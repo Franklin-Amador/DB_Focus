@@ -36,6 +36,9 @@ func (l *Lexer) readQuotedIdent() string {
 // NextToken returns the next token, recording where it ends.
 func (l *Lexer) NextToken() Token {
 	tok := l.scanToken()
+	for tok.Type == tokenSkip { // a loop, so junk input cannot grow the stack
+		tok = l.scanToken()
+	}
 	tok.End = min(l.pos, len(l.input))
 	return tok
 }
@@ -87,7 +90,7 @@ func (l *Lexer) scanToken() Token {
 		}
 		// Not a valid dollar-quote (e.g. a lone $): skip it and get next token.
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	case '\'':
 		tok.Type = TokenString
 		tok.Literal = l.readString()
@@ -105,7 +108,7 @@ func (l *Lexer) scanToken() Token {
 		}
 		// Single : is not valid SQL operator - skip it
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	case '<':
 		if l.pos+1 < len(l.input) && l.input[l.pos+1] == '>' {
 			l.readChar()
@@ -142,7 +145,7 @@ func (l *Lexer) scanToken() Token {
 		} else {
 			// Bare '!' is not a valid operator - skip it
 			l.readChar()
-			return l.NextToken()
+			return Token{Type: tokenSkip}
 		}
 	case '"':
 		tok.Type = TokenIdent
@@ -164,7 +167,7 @@ func (l *Lexer) scanToken() Token {
 			return tok
 		}
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	default:
 		if isLetter(l.ch) {
 			literal := l.readIdentifier()

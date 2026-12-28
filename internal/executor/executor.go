@@ -52,6 +52,7 @@ func (e *Executor) Execute(ctx context.Context, stmt ast.Statement) (*Result, er
 		return nil, err
 	}
 
+	ctx = withBudget(ctx)
 	if res, err, ok := e.dispatch(ctx, stmt); ok {
 		return res, err
 	}

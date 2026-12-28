@@ -30,26 +30,51 @@ type Identifier struct {
 }
 
 // ScalarExpr is a node of a scalar expression tree. It is a plain struct (no
-// interfaces) so it can travel through gob. Kind is "literal" (Literal),
-// "column" (Column), "unary" (Op, Left) or "binary" (Op, Left, Right).
+// interfaces) so it can travel through gob. Kind is one of:
+//
+//	"literal" (Literal), "column" (Column)
+//	"unary" (Op, Left), "not" (Left)
+//	"binary" (Op, Left, Right): arithmetic, ||, comparisons, AND, OR
+//	"isnull" (Left), "in" (Left, Args), "between" (Left, Args = low, high),
+//	"like" (Op = LIKE|ILIKE, Left, Right); all four honour Negate
+//	"case" (Left = operand or nil, Args = when/then pairs, Right = else)
+//	"cast" (Left, Type, TypeArgs)
+//	"func" (Op = lower-case name, Args)
 type ScalarExpr struct {
-	Kind    string
-	Op      string
-	Literal Literal
-	Column  string
-	Left    *ScalarExpr
-	Right   *ScalarExpr
+	Kind     string
+	Op       string
+	Literal  Literal
+	Column   string
+	Left     *ScalarExpr
+	Right    *ScalarExpr
+	Args     []*ScalarExpr
+	Type     string
+	TypeArgs []int
+	Negate   bool
 }
 
 // ColumnRefs returns every column referenced by the expression.
 func (x *ScalarExpr) ColumnRefs() []string {
+	var refs []string
+	x.Walk(func(n *ScalarExpr) {
+		if n.Kind == "column" {
+			refs = append(refs, n.Column)
+		}
+	})
+	return refs
+}
+
+// Walk calls fn for every node of the tree, parents before children.
+func (x *ScalarExpr) Walk(fn func(*ScalarExpr)) {
 	if x == nil {
-		return nil
+		return
 	}
-	if x.Kind == "column" {
-		return []string{x.Column}
+	fn(x)
+	x.Left.Walk(fn)
+	for _, a := range x.Args {
+		a.Walk(fn)
 	}
-	return append(x.Left.ColumnRefs(), x.Right.ColumnRefs()...)
+	x.Right.Walk(fn)
 }
 
 // WindowFunc is a window-function call: FUNC(arg) OVER (PARTITION BY ... ORDER BY ...).
@@ -325,6 +350,10 @@ type WhereClause struct {
 	ValueList []Literal
 	Negate    bool
 
+	// Expr replaces Column when the left operand is an expression
+	// (WHERE precio * 2 > 100). Such leaves never use an index.
+	Expr *ScalarExpr
+
 	// Compound fields (used when Conj != "").
 	Left  *WhereClause
 	Conj  string // "AND" or "OR"
@@ -344,6 +373,9 @@ func (w *WhereClause) LeafColumns() []string {
 		return nil
 	}
 	if w.Conj == "" {
+		if w.Expr != nil {
+			return w.Expr.ColumnRefs()
+		}
 		// EXISTS predicates have no left column; subquery/IN-list leaves resolve
 		// their inner columns separately. Only validate a real left column name.
 		if w.Column.Name == "" {

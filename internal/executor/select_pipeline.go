@@ -155,7 +155,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 	}
 
 	// Scalar expressions (precio * 2 AS d), appended as extra columns.
-	if err := computeScalars(stmt, rs, itemIdx); err != nil {
+	if err := computeScalars(ctx, stmt, rs, itemIdx); err != nil {
 		return nil, err
 	}
 

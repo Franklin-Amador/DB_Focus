@@ -2005,3 +2005,15 @@ localhost:4444, base `postgres`, usuario `postgres`, password `4444`.
   lo no soportado sigue la ruta tolerante anterior), `executor/scalar_expr.go` (evaluación y columnas
   calculadas sobre copias de las filas). El wire escribe los float sin exponente.
 - Pendiente: una expresión no soportada con `+ / %` sigue truncando el `SELECT` como antes.
+
+### Session: December 28, 2026 - CASE, CAST, funciones escalares, límites y `\d` de psql
+
+- `ast.ScalarExpr` cubre `CASE`, `CAST`/`::`, comparaciones y funciones; `WhereClause.Expr` admite una
+  expresión como lado izquierdo. Funciones en `executor/scalar_funcs.go`. Una función desconocida junto a
+  operadores ahora es error (salvo consultas de catálogo), en vez de truncar el `SELECT`.
+- Límites (la demo pública no tiene auth y un desbordamiento de pila mata el proceso): 200 niveles, 2000
+  nodos, 1 MiB por texto, 64 MiB por consulta, cuerpo HTTP de 8 MiB (413). El wire ya limitaba a 1 MiB.
+- `catalog/psql_describe.go`: psql lee por posición y se cae si faltan columnas; cada consulta de
+  `describe.c` se reconoce por su prefijo exacto y responde su ancho (`\d+` añade columnas).
+- Pendiente: las vistas creadas en la sesión en curso no guardan `QueryText` en el catálogo en memoria,
+  así que `\d+ vista` no muestra la definición; `ORDER BY` por expresión y agregados dentro de expresiones.

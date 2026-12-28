@@ -408,7 +408,10 @@ func (p *Parser) parseWhereOr() (*ast.WhereClause, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == TokenOr {
+	for terms := 1; p.cur.Type == TokenOr; terms++ {
+		if terms >= maxWhereTerms {
+			return nil, p.errorf("expression too deeply nested")
+		}
 		p.next()
 		right, err := p.parseWhereAnd()
 		if err != nil {
@@ -425,7 +428,10 @@ func (p *Parser) parseWhereAnd() (*ast.WhereClause, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == TokenAnd {
+	for terms := 1; p.cur.Type == TokenAnd; terms++ {
+		if terms >= maxWhereTerms {
+			return nil, p.errorf("expression too deeply nested")
+		}
 		p.next()
 		right, err := p.parseWherePredicate()
 		if err != nil {
@@ -458,7 +464,29 @@ func (p *Parser) parseWherePredicate() (*ast.WhereClause, error) {
 		return &ast.WhereClause{Operator: "EXISTS", Negate: negate, Sub: sub}, nil
 	}
 
+	// An expression on the left side: WHERE precio * 2 > 100.
+	if p.predClause == "" {
+		if expr, ok := p.tryParseWhereExpr(); ok {
+			w, err := p.parseWhereComparison(ast.Identifier{}, clause)
+			if err != nil {
+				return nil, err
+			}
+			if w.Sub != nil {
+				return nil, p.errorf("subqueries cannot be compared with an expression")
+			}
+			w.Expr = expr
+			return w, nil
+		}
+		if p.exprErr != nil {
+			return nil, p.exprErr
+		}
+	}
+
 	if p.cur.Type == TokenLParen {
+		if !p.enter() {
+			return nil, p.exprErr
+		}
+		defer p.leave()
 		p.next()
 		inner, err := p.parseWhereOr()
 		if err != nil {
@@ -491,6 +519,11 @@ func (p *Parser) parseWherePredicate() (*ast.WhereClause, error) {
 	default:
 		return nil, p.errorf("expected column in %s", clause)
 	}
+	return p.parseWhereComparison(col, clause)
+}
+
+// parseWhereComparison parses the operator and right side of a predicate leaf.
+func (p *Parser) parseWhereComparison(col ast.Identifier, clause string) (*ast.WhereClause, error) {
 	// IN (list | subquery) / NOT IN (...).
 	if p.cur.Type == TokenIn || (p.cur.Type == TokenNot && p.peek.Type == TokenIn) {
 		negate := false
@@ -983,6 +1016,9 @@ func (p *Parser) parseLimitOffset() (int, int, error) {
 func (p *Parser) parseSelectItem(depth *int, exprIdx int) (ast.Identifier, bool, bool, error) {
 	if id, stop, ok := p.tryParseScalarItem(exprIdx); ok {
 		return id, false, stop, nil
+	}
+	if p.exprErr != nil {
+		return ast.Identifier{}, false, false, p.exprErr
 	}
 
 	allowMissingDelta := false

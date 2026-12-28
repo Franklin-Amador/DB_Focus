@@ -78,7 +78,7 @@ func (e *Executor) executeSelectMain(ctx context.Context, stmt *ast.Select) (*Re
 
 	// Handle SELECT without FROM clause
 	if stmt.Table.Name == "" && stmt.Table.Subquery == nil {
-		return e.executeSelectNoTable(stmt)
+		return e.executeSelectNoTable(ctx, stmt)
 	}
 
 	// Handle a set-returning function call as the row source: FROM fn(args).
@@ -136,7 +136,7 @@ func (e *Executor) executeSelectFromTable(ctx context.Context, stmt *ast.Select,
 }
 
 // executeSelectNoTable handles SELECT without FROM clause.
-func (e *Executor) executeSelectNoTable(stmt *ast.Select) (*Result, error) {
+func (e *Executor) executeSelectNoTable(ctx context.Context, stmt *ast.Select) (*Result, error) {
 	if stmt.Star {
 		return &Result{Tag: constants.ResultSelectTag(0)}, nil
 	}
@@ -145,15 +145,18 @@ func (e *Executor) executeSelectNoTable(stmt *ast.Select) (*Result, error) {
 	if len(stmt.Columns) > 0 {
 		row := make([]interface{}, len(stmt.Columns))
 		// There is no FROM, so any column inside an expression is unknown.
-		resolve := func(name string) (int, error) {
+		env := &scalarEnv{resolve: func(name string) (int, error) {
 			return -1, fmt.Errorf("column %s not found", name)
-		}
+		}}
 		for i, id := range stmt.Columns {
 			if id.Expr == nil {
 				continue
 			}
-			v, err := evalScalar(id.Expr, nil, resolve)
+			v, err := env.eval(id.Expr)
 			if err != nil {
+				return nil, err
+			}
+			if err := charge(ctx, v); err != nil {
 				return nil, err
 			}
 			row[i] = v
@@ -669,7 +672,7 @@ func (e *Executor) fetchRows(ctx context.Context, table *catalog.Table, stmt *as
 	// goes through SelectWhere (which scans when there is no index); range and
 	// BETWEEN go through SelectRange, which reports whether an index handled it
 	// and otherwise leaves the scan below to do the work.
-	if where.IsLeaf() {
+	if where.IsLeaf() && where.Expr == nil {
 		col := stripTableQualifier(where.Column.Name, stmt.Table)
 		switch where.Operator {
 		case "", "=":

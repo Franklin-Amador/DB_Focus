@@ -144,6 +144,10 @@ func substituteScalar(x *ast.ScalarExpr, paramValues map[string]string) *ast.Sca
 	}
 	cp := *x
 	cp.Left = substituteScalar(x.Left, paramValues)
+	cp.Args = make([]*ast.ScalarExpr, len(x.Args))
+	for i, a := range x.Args {
+		cp.Args[i] = substituteScalar(a, paramValues)
+	}
 	cp.Right = substituteScalar(x.Right, paramValues)
 	return &cp
 }
@@ -227,6 +231,7 @@ func (e *Executor) substituteWhereClause(where *ast.WhereClause, paramValues map
 	}
 
 	newWhere := *where
+	newWhere.Expr = substituteScalar(where.Expr, paramValues)
 
 	// Substitute value in WHERE clause
 	if where.Value.Kind == "identifier" {

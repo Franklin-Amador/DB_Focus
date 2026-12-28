@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -259,11 +260,33 @@ func (m *tableMeta) apiColumns() []apiColumnInfo {
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
+// maxRequestBody bounds JSON request bodies; generous enough for SQL scripts.
+const maxRequestBody = 8 << 20
+
+var errBodyTooLarge = errors.New("request body too large")
+
+// decodeBody reads a JSON request body of at most maxRequestBody bytes. When it
+// is larger it sets status 413 and returns errBodyTooLarge for the caller to
+// report in its own response shape.
+func decodeBody(w http.ResponseWriter, r *http.Request, into interface{}) error {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBody)).Decode(into)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return errBodyTooLarge
+	}
+	if err != nil {
+		return errors.New("invalid request body")
+	}
+	return nil
+}
+
 func handleAPIQuery(h *executeHandler, timeout time.Duration) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req apiQueryRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, apiQueryResponse{Error: "invalid request body"})
+		if err := decodeBody(w, r, &req); err != nil {
+			writeJSON(w, apiQueryResponse{Error: err.Error()})
 			return
 		}
 		if req.SQL == "" {
@@ -302,8 +325,8 @@ func handleAPIQuery(h *executeHandler, timeout time.Duration) http.HandlerFunc {
 func handleAPIScript(h *executeHandler, timeout time.Duration) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req apiQueryRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, apiScriptResponse{FailedIndex: 0, Error: "invalid request body"})
+		if err := decodeBody(w, r, &req); err != nil {
+			writeJSON(w, apiScriptResponse{FailedIndex: 0, Error: err.Error()})
 			return
 		}
 		if req.SQL == "" {
@@ -601,8 +624,8 @@ func handleAPIDiagram(cl *catalog.Cluster) http.HandlerFunc {
 func handleAPIValidate() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req apiQueryRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, apiValidateResponse{Valid: false, Error: "invalid request"})
+		if err := decodeBody(w, r, &req); err != nil {
+			writeJSON(w, apiValidateResponse{Valid: false, Error: err.Error()})
 			return
 		}
 		if req.SQL == "" {

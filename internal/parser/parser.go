@@ -18,6 +18,11 @@ type Parser struct {
 	predClause string
 	// prevEnd is the source offset where the previously consumed token ends.
 	prevEnd int
+	// depth and nodes bound recursion and expression size; exprErr records a
+	// limit that must fail the parse instead of backtracking.
+	depth   int
+	nodes   int
+	exprErr error
 }
 
 func NewParser(input string) *Parser {
@@ -117,7 +122,8 @@ func (p *Parser) parseSelect() (ast.Statement, error) {
 	// Zero-argument scalar function call like SELECT version(). Aggregate calls
 	// (SUM(col), etc.) are excluded so they fall through to normal column
 	// parsing, which handles their arguments.
-	if p.cur.Type == TokenIdent && p.peek.Type == TokenLParen && !p.isFunctionCallStart() {
+	if p.cur.Type == TokenIdent && p.peek.Type == TokenLParen && !p.isFunctionCallStart() &&
+		!isScalarSyntax(p.cur.Literal) {
 		name := p.cur.Literal
 		p.next()
 		if !p.expect(TokenLParen) {
@@ -191,6 +197,11 @@ func (p *Parser) parseSelect() (ast.Statement, error) {
 // which belong to the enclosing query. ctes are attached to the returned Select.
 func (p *Parser) parseSelectCore(ctes []ast.CTE) (*ast.Select, error) {
 	stmt := &ast.Select{With: ctes}
+	// Subqueries and derived tables recurse through here.
+	if !p.enter() {
+		return nil, p.exprErr
+	}
+	defer p.leave()
 
 	if p.cur.Type == TokenDistinct {
 		stmt.Distinct = true

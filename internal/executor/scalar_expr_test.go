@@ -167,15 +167,17 @@ func TestScalarSelectDoesNotMutateTable(t *testing.T) {
 	}
 }
 
-// Expressions the scalar parser does not cover keep the historical behaviour
-// (a NULL placeholder), which DBeaver relies on.
+// Expressions the scalar parser does not cover keep the historical behaviour,
+// which DBeaver relies on.
 func TestUnsupportedExpressionsUnchanged(t *testing.T) {
 	e := newScalarExec(t)
 	for _, c := range []struct{ sql, want string }{
-		{"SELECT id, CASE WHEN 1 = 1 THEN 'a' ELSE 'b' END AS x FROM productos WHERE id = 1", "id,x|1,NULL"},
-		{"SELECT id, CAST(precio AS TEXT) AS x FROM productos WHERE id = 1", "id,x|1,NULL"},
-		{"SELECT id, upper(nombre) AS x FROM productos WHERE id = 1", "id,x|1,pan"},
-		{"SELECT precio::text AS x FROM productos WHERE id = 1", "x|3"},
+		{"SELECT id, CAST(precio AS date) AS x FROM productos WHERE id = 1", "id,x|1,NULL"},
+		{"SELECT precio::regclass AS x FROM productos WHERE id = 1", "x|3"},
+		{"SELECT id, desconocida(nombre) AS x FROM productos WHERE id = 1", "id,x|1,pan"},
+		{"SELECT id, pg_catalog.upper(nombre) AS x FROM productos WHERE id = 1", "id,x|1,pan"},
+		{"SELECT nombre::pg_catalog.text FROM productos WHERE id = 1", "nombre|pan"},
+		{"SELECT 'r'::\"char\" AS x", "x|r"},
 	} {
 		r, err := run(e, c.sql)
 		if err != nil {

@@ -1348,10 +1348,10 @@ func TestParseScalarSelectItems(t *testing.T) {
 
 func TestParseScalarBacktracks(t *testing.T) {
 	for _, q := range []string{
-		"SELECT id, CASE WHEN a = 1 THEN 2 END AS x FROM t",
-		"SELECT id, CAST(a AS TEXT) AS x FROM t",
-		"SELECT id, upper(a) || 'x' AS x FROM t",
-		"SELECT a::text AS x FROM t",
+		"SELECT id, CAST(a AS date) AS x FROM t",
+		"SELECT a::regclass AS x FROM t",
+		"SELECT id, unknown(a) AS x FROM t",
+		"SELECT a::pg_catalog.text AS x FROM t",
 		"SELECT COUNT(*) FROM t",
 		"SELECT t.* FROM t",
 	} {

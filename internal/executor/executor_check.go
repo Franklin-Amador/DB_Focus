@@ -108,6 +108,13 @@ func evalCheckPredicate(where *ast.WhereClause, row []interface{}, resolve func(
 		return evalWhere(where, row, resolve)
 	}
 
+	if where.Expr != nil {
+		match, unknown, err := evalExprLeaf(where, row, resolve, func(lit ast.Literal) interface{} {
+			return checkOperand(lit, row, resolve)
+		})
+		return match || unknown, err
+	}
+
 	idx, ok := resolve(where.Column.Name)
 	if !ok {
 		return false, fmt.Errorf("column %s not found", where.Column.Name)

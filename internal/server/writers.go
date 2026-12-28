@@ -84,10 +84,23 @@ func writeDataRow(rw *bufio.ReadWriter, values []interface{}) error {
 			continue
 		}
 		str := formatValue(val)
+		if err := checkFieldSize(buf.Len(), len(str)); err != nil {
+			return err
+		}
 		_ = binary.Write(&buf, binary.BigEndian, int32(len(str)))
 		buf.WriteString(str)
 	}
 	return writeMessage(rw, 'D', buf.Bytes())
+}
+
+// checkFieldSize rejects a field whose length, or the message it would give,
+// does not fit in the protocol's int32 lengths.
+func checkFieldSize(used, n int) error {
+	// 4 bytes for the field length and 4 for the message length.
+	if int64(n) > math.MaxInt32-8-int64(used) {
+		return fmt.Errorf("value of %d bytes is too large to send", n)
+	}
+	return nil
 }
 
 // formatValue renders a cell in the wire text format. Floats are written
