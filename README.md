@@ -89,6 +89,7 @@ postgresql://postgres:4444@localhost:4444/postgres
 ## SQL soportado
 
 - `SELECT` [DISTINCT] columnas FROM tabla [WHERE predicado] [GROUP BY columna] [HAVING predicado] [QUALIFY predicado] [ORDER BY columna [ASC|DESC]] [LIMIT n] [OFFSET n]
+  - **Expresiones escalares** en la lista del `SELECT`: literales, columnas, paréntesis, `+ - * / %` y `||`, con alias (`SELECT precio * 2 AS d FROM productos`, `SELECT 1 + 1`). `NULL` se propaga, la división entera trunca y dividir por cero es error. No incluye funciones, `CASE` ni `CAST` dentro de la expresión.
   - `predicado`: `columna OP literal` combinable con `AND`/`OR` y paréntesis. `OP` puede ser `=`, `<>` (o `!=`), `<`, `>`, `<=`, `>=`. También `columna BETWEEN min AND max` (rango inclusivo en ambos extremos).
   - Orden lógico de evaluación: `FROM/JOIN → WHERE → GROUP BY + agregados → HAVING → funciones de ventana → QUALIFY → ORDER BY → proyección → DISTINCT → LIMIT/OFFSET`.
 - `SELECT` [DISTINCT] ... FROM tabla [NATURAL] [INNER|LEFT|RIGHT|FULL [OUTER]|CROSS] JOIN tabla2 [ON tabla.col = tabla2.col | USING (col, ...)] [JOIN tabla3 ...] ... [WHERE ...] [ORDER BY columna [ASC|DESC]] [LIMIT n]

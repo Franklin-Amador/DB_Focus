@@ -144,6 +144,20 @@ func (e *Executor) executeSelectNoTable(stmt *ast.Select) (*Result, error) {
 	rows := [][]interface{}{}
 	if len(stmt.Columns) > 0 {
 		row := make([]interface{}, len(stmt.Columns))
+		// There is no FROM, so any column inside an expression is unknown.
+		resolve := func(name string) (int, error) {
+			return -1, fmt.Errorf("column %s not found", name)
+		}
+		for i, id := range stmt.Columns {
+			if id.Expr == nil {
+				continue
+			}
+			v, err := evalScalar(id.Expr, nil, resolve)
+			if err != nil {
+				return nil, err
+			}
+			row[i] = v
+		}
 		rows = append(rows, row)
 	}
 
@@ -166,6 +180,9 @@ type joinColumn struct {
 	typ    string
 	expr   string
 	hidden bool
+	// scalarAlias is the output name of a computed scalar expression. Those
+	// columns have no name, so they never shadow a source column.
+	scalarAlias string
 }
 
 // executeJoinSelect handles JOIN queries, including chains of N joins

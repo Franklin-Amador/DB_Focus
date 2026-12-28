@@ -16,6 +16,8 @@ type Parser struct {
 	// default). HAVING leaves may reference aggregate expressions; QUALIFY
 	// leaves may additionally reference window-function calls.
 	predClause string
+	// prevEnd is the source offset where the previously consumed token ends.
+	prevEnd int
 }
 
 func NewParser(input string) *Parser {
@@ -27,6 +29,7 @@ func NewParser(input string) *Parser {
 }
 
 func (p *Parser) next() {
+	p.prevEnd = p.cur.End
 	p.cur = p.peek
 	p.peek = p.l.NextToken()
 }

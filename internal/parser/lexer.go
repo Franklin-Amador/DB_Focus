@@ -9,6 +9,9 @@ type Lexer struct {
 	input string
 	pos   int
 	ch    byte
+	// arith makes the lexer emit arithmetic operator tokens. It is only set
+	// while a select-list item is being tried as a scalar expression.
+	arith bool
 }
 
 func NewLexer(input string) *Lexer {
@@ -30,8 +33,21 @@ func (l *Lexer) readQuotedIdent() string {
 	return s
 }
 
+// NextToken returns the next token, recording where it ends.
 func (l *Lexer) NextToken() Token {
+	tok := l.scanToken()
+	tok.End = min(l.pos, len(l.input))
+	return tok
+}
+
+func (l *Lexer) scanToken() Token {
 	l.skipWhitespace()
+
+	if l.arith {
+		if tok, ok := l.scanArith(); ok {
+			return tok
+		}
+	}
 
 	tok := Token{Pos: l.pos}
 

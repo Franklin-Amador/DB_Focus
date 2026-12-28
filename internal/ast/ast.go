@@ -23,6 +23,33 @@ type Identifier struct {
 	// Subquery is set when the reference is a derived table (FROM (SELECT ...) x);
 	// Name is then empty and Alias carries the derived-table alias.
 	Subquery *Select
+	// Expr is set when a select-list item is a scalar expression made of
+	// literals, columns and operators (SELECT precio * 2 AS d). Name is then
+	// empty and Alias carries the output column name.
+	Expr *ScalarExpr
+}
+
+// ScalarExpr is a node of a scalar expression tree. It is a plain struct (no
+// interfaces) so it can travel through gob. Kind is "literal" (Literal),
+// "column" (Column), "unary" (Op, Left) or "binary" (Op, Left, Right).
+type ScalarExpr struct {
+	Kind    string
+	Op      string
+	Literal Literal
+	Column  string
+	Left    *ScalarExpr
+	Right   *ScalarExpr
+}
+
+// ColumnRefs returns every column referenced by the expression.
+func (x *ScalarExpr) ColumnRefs() []string {
+	if x == nil {
+		return nil
+	}
+	if x.Kind == "column" {
+		return []string{x.Column}
+	}
+	return append(x.Left.ColumnRefs(), x.Right.ColumnRefs()...)
 }
 
 // WindowFunc is a window-function call: FUNC(arg) OVER (PARTITION BY ... ORDER BY ...).

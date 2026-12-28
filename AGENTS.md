@@ -1997,3 +1997,11 @@ test-users) ✅; build/vet/test + 46 integraciones ✅; nuevos tests
 
 **Cómo probar con DBeaver**: `go run ./cmd/focusd -addr :4444 -gui :9011 -data ./data`; conectar a
 localhost:4444, base `postgres`, usuario `postgres`, password `4444`.
+
+### Session: December 28, 2026 - Expresiones escalares en la lista del SELECT
+
+- Fix: `SELECT 1 AS uno`, `SELECT 'hola' AS x`, `SELECT 1 + 1 AS s` y `SELECT precio * 2 AS d` devolvían NULL.
+- `ast.Identifier.Expr` (`*ScalarExpr`), `parser/scalar.go` (modo aritmético del lexer con vuelta atrás;
+  lo no soportado sigue la ruta tolerante anterior), `executor/scalar_expr.go` (evaluación y columnas
+  calculadas sobre copias de las filas). El wire escribe los float sin exponente.
+- Pendiente: una expresión no soportada con `+ / %` sigue truncando el `SELECT` como antes.

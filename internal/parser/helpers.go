@@ -981,6 +981,10 @@ func (p *Parser) parseLimitOffset() (int, int, error) {
 // caller should stop parsing further items (e.g., reached FROM/EOF), and an
 // error if any.
 func (p *Parser) parseSelectItem(depth *int, exprIdx int) (ast.Identifier, bool, bool, error) {
+	if id, stop, ok := p.tryParseScalarItem(exprIdx); ok {
+		return id, false, stop, nil
+	}
+
 	allowMissingDelta := false
 	lastIdent := ""
 	alias := ""
