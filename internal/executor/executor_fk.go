@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"dbf/internal/ast"
 	"dbf/internal/catalog"
 )
 
@@ -24,19 +23,14 @@ func normalizeAction(action string) string {
 }
 
 // enforceDeleteReferences applies ON DELETE referential actions for every parent
-// row that `where` selects. It MUST be called without holding any table lock:
-// it snapshots the matched parent rows under a read lock, then mutates and
-// persists child tables (possibly the same table, for self-references). This
+// row in deleted (copies). It MUST be called without holding any table lock:
+// it mutates and persists child tables (possibly the same table, for self-references). This
 // also fixes a latent deadlock in the old design, where the FK check ran while
 // the parent's write lock was held and self-referencing tables re-locked it.
-func (e *Executor) enforceDeleteReferences(schema, tableName string, table *catalog.Table, where *ast.WhereClause) error {
+func (e *Executor) enforceDeleteReferences(schema, tableName string, table *catalog.Table, deleted [][]interface{}) error {
 	refs := e.catalog.ForeignKeyReferencers(schemaOrPublic(schema), tableName)
 	if len(refs) == 0 {
 		return nil
-	}
-	deleted, err := e.snapshotMatchedRows(table, where)
-	if err != nil {
-		return err
 	}
 	// Two phases so a cascade is not left half-applied when a RESTRICT (or a
 	// SET NULL on a NOT NULL column) deeper in the graph blocks the delete:
@@ -118,11 +112,13 @@ func fkColumnNotNull(ref catalog.FKReferencer) bool {
 }
 
 // enforceUpdateReferences applies ON UPDATE referential actions when the updated
-// column is referenced by a child foreign key and its value changes. This closes
+// column is referenced by a child foreign key and its value changes. It only
+// checks; the returned function applies the actions. This closes
 // the gap where UPDATE of a referenced key silently orphaned child rows: with
 // the default (RESTRICT) it now blocks, exactly like DELETE. It must be called
 // before the parent rows are modified and without holding any table lock.
-func (e *Executor) enforceUpdateReferences(schema, tableName string, table *catalog.Table, where *ast.WhereClause, updatedCol string, newValue interface{}) error {
+func (e *Executor) enforceUpdateReferences(schema, tableName string, table *catalog.Table, rows [][]interface{}, updatedCol string, newValue interface{}) (func() error, error) {
+	none := func() error { return nil }
 	allRefs := e.catalog.ForeignKeyReferencers(schemaOrPublic(schema), tableName)
 	var refs []catalog.FKReferencer
 	for _, r := range allRefs {
@@ -131,22 +127,19 @@ func (e *Executor) enforceUpdateReferences(schema, tableName string, table *cata
 		}
 	}
 	if len(refs) == 0 {
-		return nil
+		return none, nil
 	}
 
 	updatedIdx := findColumnIndex(table.Columns, updatedCol)
 	if updatedIdx == -1 {
-		return nil
+		return none, nil
 	}
-	oldValues, err := e.distinctMatchedValues(table, where, updatedIdx)
-	if err != nil {
-		return err
-	}
+	oldValues := distinctValues(rows, updatedIdx)
 
 	parentLabel := qualifiedName(schemaOrPublic(schema), tableName)
 	// Two phases (check, then apply) so a blocked update never leaves a cascade
 	// half-applied; see enforceDeleteReferences.
-	for _, apply := range []bool{false, true} {
+	run := func(apply bool) error {
 		visited := map[string]bool{}
 		for _, oldVal := range oldValues {
 			if catalog.ValuesEqual(oldVal, newValue) {
@@ -156,8 +149,12 @@ func (e *Executor) enforceUpdateReferences(schema, tableName string, table *cata
 				return err
 			}
 		}
+		return nil
 	}
-	return nil
+	if err := run(false); err != nil {
+		return nil, err
+	}
+	return func() error { return run(true) }, nil
 }
 
 // cascadeUpdateValue propagates a changed key value (oldValue -> newValue) to the
@@ -219,42 +216,12 @@ func (e *Executor) cascadeUpdateValue(parentLabel string, refs []catalog.FKRefer
 // --- Row helpers (each manages its own locking; never call while holding a
 // lock on the same table). ---
 
-// snapshotMatchedRows returns copies of the rows matched by `where`.
-func (e *Executor) snapshotMatchedRows(table *catalog.Table, where *ast.WhereClause) ([][]interface{}, error) {
-	resolve := columnResolver(table)
-	table.Mu().RLock()
-	defer table.Mu().RUnlock()
-
-	var out [][]interface{}
-	for _, row := range table.Rows {
-		ok, err := evalWhere(where, row, resolve)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			rowCopy := make([]interface{}, len(row))
-			copy(rowCopy, row)
-			out = append(out, rowCopy)
-		}
-	}
-	return out, nil
-}
-
-// distinctMatchedValues returns the distinct values of column colIdx among the
-// rows matched by `where`.
-func (e *Executor) distinctMatchedValues(table *catalog.Table, where *ast.WhereClause, colIdx int) ([]interface{}, error) {
-	resolve := columnResolver(table)
-	table.Mu().RLock()
-	defer table.Mu().RUnlock()
-
+// distinctValues returns the distinct values of column colIdx among rows.
+func distinctValues(rows [][]interface{}, colIdx int) []interface{} {
 	seen := map[string]bool{}
 	var out []interface{}
-	for _, row := range table.Rows {
-		ok, err := evalWhere(where, row, resolve)
-		if err != nil {
-			return nil, err
-		}
-		if !ok || colIdx >= len(row) {
+	for _, row := range rows {
+		if colIdx >= len(row) {
 			continue
 		}
 		k := fmt.Sprintf("%v", row[colIdx])
@@ -264,7 +231,7 @@ func (e *Executor) distinctMatchedValues(table *catalog.Table, where *ast.WhereC
 		seen[k] = true
 		out = append(out, row[colIdx])
 	}
-	return out, nil
+	return out
 }
 
 // snapshotMatchingRows returns copies of rows whose column colIdx equals value.

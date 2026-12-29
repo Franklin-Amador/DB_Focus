@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -41,7 +42,7 @@ func tableHasChecks(table *catalog.Table) bool {
 // enforceRowChecks verifies every CHECK constraint against a full row, returning
 // an error on the first violation. A CHECK predicate references the row's own
 // columns and is evaluated with the same comparison semantics as WHERE.
-func (e *Executor) enforceRowChecks(table *catalog.Table, row []interface{}) error {
+func (e *Executor) enforceRowChecks(ctx context.Context, table *catalog.Table, row []interface{}) error {
 	resolve := columnResolver(table)
 	for _, c := range table.Constraints {
 		if c.Type != constants.ConstraintCheck || c.CheckExpr == "" {
@@ -51,7 +52,7 @@ func (e *Executor) enforceRowChecks(table *catalog.Table, row []interface{}) err
 		if err != nil {
 			return err
 		}
-		ok, err := evalCheckPredicate(pred, row, resolve)
+		ok, err := evalCheckPredicate(ctx, pred, row, resolve)
 		if err != nil {
 			return fmt.Errorf("CHECK constraint %s: %w", checkLabel(c), err)
 		}
@@ -63,19 +64,16 @@ func (e *Executor) enforceRowChecks(table *catalog.Table, row []interface{}) err
 }
 
 // checkRowsAfterUpdate enforces CHECK constraints against the post-update image
-// of every row the WHERE clause selects: it snapshots the matched rows, applies
-// the assignments to the copies, and validates them before the real mutation.
-func (e *Executor) checkRowsAfterUpdate(table *catalog.Table, where *ast.WhereClause, apply func([]interface{})) error {
+// of every row the UPDATE selects: it applies the assignments to copies and
+// validates them before the real mutation.
+func (e *Executor) checkRowsAfterUpdate(ctx context.Context, table *catalog.Table, rows [][]interface{}, apply func([]interface{})) error {
 	if !tableHasChecks(table) {
 		return nil
 	}
-	rows, err := e.snapshotMatchedRows(table, where)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
+	for _, old := range rows {
+		row := append([]interface{}(nil), old...)
 		apply(row)
-		if err := e.enforceRowChecks(table, row); err != nil {
+		if err := e.enforceRowChecks(ctx, table, row); err != nil {
 			return err
 		}
 	}
@@ -87,12 +85,12 @@ func (e *Executor) checkRowsAfterUpdate(table *catalog.Table, where *ast.WhereCl
 // of the same row (CHECK (fin > inicio)): an identifier operand that resolves to
 // a column is read from the row; otherwise it is treated as a literal. IN / EXISTS
 // (unusual in a CHECK) defer to the standard evaluator.
-func evalCheckPredicate(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
+func evalCheckPredicate(ctx context.Context, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
 	if where == nil {
 		return true, nil
 	}
 	if where.Conj != "" {
-		left, err := evalCheckPredicate(where.Left, row, resolve)
+		left, err := evalCheckPredicate(ctx, where.Left, row, resolve)
 		if err != nil {
 			return false, err
 		}
@@ -102,14 +100,14 @@ func evalCheckPredicate(where *ast.WhereClause, row []interface{}, resolve func(
 		if where.Conj == "AND" && !left {
 			return false, nil
 		}
-		return evalCheckPredicate(where.Right, row, resolve)
+		return evalCheckPredicate(ctx, where.Right, row, resolve)
 	}
 	if where.Operator == "IN" || where.Operator == "EXISTS" || where.Sub != nil {
-		return evalWhere(where, row, resolve)
+		return evalWhere(ctx, where, row, resolve)
 	}
 
 	if where.Expr != nil {
-		match, unknown, err := evalExprLeaf(where, row, resolve, func(lit ast.Literal) interface{} {
+		match, unknown, err := evalExprLeaf(ctx, where, row, resolve, func(lit ast.Literal) interface{} {
 			return checkOperand(lit, row, resolve)
 		})
 		return match || unknown, err

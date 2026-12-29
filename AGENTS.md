@@ -2017,3 +2017,13 @@ localhost:4444, base `postgres`, usuario `postgres`, password `4444`.
   `describe.c` se reconoce por su prefijo exacto y responde su ancho (`\d+` añade columnas).
 - Pendiente: las vistas creadas en la sesión en curso no guardan `QueryText` en el catálogo en memoria,
   así que `\d+ vista` no muestra la definición; `ORDER BY` por expresión y agregados dentro de expresiones.
+
+### Session: December 28, 2026 - UPDATE/DELETE atómicos, signo en CHECK y límite de tiempo en expresiones
+
+- `UPDATE`/`DELETE` evalúan el `WHERE` una sola vez (`matchForWrite`) antes de triggers, cascadas o escrituras;
+  FK, `UNIQUE` y `CHECK` se validan antes de aplicar. Tras el primer cambio la sentencia ya no se cancela.
+- El texto fuente de una subcláusula se toma desde `p.prevEnd`: `cur.Pos` perdía un `-` inicial.
+- El contexto llega a la evaluación de expresiones y `LIKE` tiene un presupuesto de pasos por consulta
+  (400M, unos 2 s), que es el único límite por el protocolo wire.
+- Pendiente: `- 5` (con espacio) pierde el signo en literales; `x LIKE 'a%'` sin paréntesis en la lista del
+  `SELECT` devuelve NULL; `WHERE x LIKE ...` sobre una columna simple no está soportado.

@@ -140,7 +140,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 
 	// HAVING: filter the grouped rows (aggregates, GROUP BY keys, aliases).
 	if stmt.Having != nil {
-		rows, err := filterRows(rs, stmt, stmt.Having, "HAVING")
+		rows, err := filterRows(ctx, rs, stmt, stmt.Having, "HAVING")
 		if err != nil {
 			return nil, err
 		}
@@ -167,7 +167,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 
 	// QUALIFY.
 	if qualify != nil {
-		rows, err := filterRows(rs, stmt, qualify, "QUALIFY", hidden)
+		rows, err := filterRows(ctx, rs, stmt, qualify, "QUALIFY", hidden)
 		if err != nil {
 			return nil, err
 		}
@@ -201,7 +201,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 // filterRows keeps the rows of rs that satisfy pred. References resolve
 // against the rowset and the select-list aliases (memoized per query);
 // extra maps names to indexes that take precedence (hidden window columns).
-func filterRows(rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause string, extra ...map[string]int) ([][]interface{}, error) {
+func filterRows(ctx context.Context, rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause string, extra ...map[string]int) ([][]interface{}, error) {
 	cache := map[string]int{}
 	resolve := func(name string) (int, bool) {
 		for _, m := range extra {
@@ -221,7 +221,7 @@ func filterRows(rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause stri
 	}
 	filtered := make([][]interface{}, 0, len(rs.rows))
 	for _, row := range rs.rows {
-		ok, err := evalWhere(pred, row, resolve)
+		ok, err := evalWhere(ctx, pred, row, resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", clause, err)
 		}

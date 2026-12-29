@@ -145,7 +145,7 @@ func (e *Executor) executeSelectNoTable(ctx context.Context, stmt *ast.Select) (
 	if len(stmt.Columns) > 0 {
 		row := make([]interface{}, len(stmt.Columns))
 		// There is no FROM, so any column inside an expression is unknown.
-		env := &scalarEnv{resolve: func(name string) (int, error) {
+		env := &scalarEnv{ctx: ctx, resolve: func(name string) (int, error) {
 			return -1, fmt.Errorf("column %s not found", name)
 		}}
 		for i, id := range stmt.Columns {
@@ -241,7 +241,7 @@ func (e *Executor) executeJoinSelect(ctx context.Context, stmt *ast.Select) (*Re
 			if useSub {
 				ok, err = e.evalWhereSub(ctx, stmt.Where, row, resolve)
 			} else {
-				ok, err = evalWhere(stmt.Where, row, resolve)
+				ok, err = evalWhere(ctx, stmt.Where, row, resolve)
 			}
 			if err != nil {
 				return nil, err
@@ -699,7 +699,7 @@ func (e *Executor) fetchRows(ctx context.Context, table *catalog.Table, stmt *as
 	all := table.SelectAll()
 	filtered := make([][]interface{}, 0, len(all))
 	for _, row := range all {
-		ok, err := evalWhere(where, row, resolve)
+		ok, err := evalWhere(ctx, where, row, resolve)
 		if err != nil {
 			return nil, err
 		}

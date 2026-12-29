@@ -98,7 +98,7 @@ func (e *Executor) evalWhereSub(ctx context.Context, where *ast.WhereClause, row
 		return whereMatches(row[idx], where.Operator, rhs), nil
 
 	default:
-		return evalWhere(where, row, resolve)
+		return evalWhere(ctx, where, row, resolve)
 	}
 }
 

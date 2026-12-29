@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -10,12 +11,12 @@ import (
 // evalWhere evaluates a (possibly compound) WHERE predicate tree against a row.
 // resolve maps a column name to its index within the row, reporting ok=false
 // when the column is unknown. A nil clause matches everything.
-func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
+func evalWhere(ctx context.Context, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
 	if where == nil {
 		return true, nil
 	}
 	if where.Conj != "" {
-		left, err := evalWhere(where.Left, row, resolve)
+		left, err := evalWhere(ctx, where.Left, row, resolve)
 		if err != nil {
 			return false, err
 		}
@@ -26,7 +27,7 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 		if where.Conj == "AND" && !left {
 			return false, nil
 		}
-		return evalWhere(where.Right, row, resolve)
+		return evalWhere(ctx, where.Right, row, resolve)
 	}
 
 	// Constant leaves produced by subquery pre-resolution (resolveSubqueries):
@@ -52,7 +53,7 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 				return false, fmt.Errorf("only literals can be compared with an expression, got %s", lit.Value)
 			}
 		}
-		match, _, err := evalExprLeaf(where, row, resolve, func(lit ast.Literal) interface{} { return literalCell(lit) })
+		match, _, err := evalExprLeaf(ctx, where, row, resolve, func(lit ast.Literal) interface{} { return literalCell(lit) })
 		return match, err
 	}
 
@@ -95,8 +96,11 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 // evalExprLeaf evaluates a predicate whose left side is an expression
 // (precio * 2 > 100). unknown reports a NULL left side, which matches nothing
 // in WHERE and passes a CHECK. operand reads a right-hand literal.
-func evalExprLeaf(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool), operand func(ast.Literal) interface{}) (match, unknown bool, err error) {
-	env := &scalarEnv{row: row, resolve: func(name string) (int, error) {
+func evalExprLeaf(ctx context.Context, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool), operand func(ast.Literal) interface{}) (match, unknown bool, err error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, false, err
+	}
+	env := &scalarEnv{ctx: ctx, row: row, resolve: func(name string) (int, error) {
 		idx, ok := resolve(name)
 		if !ok {
 			return -1, fmt.Errorf("column %s not found", name)

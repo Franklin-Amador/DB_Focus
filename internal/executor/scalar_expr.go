@@ -18,6 +18,7 @@ var (
 	errIntegerOutOfRange = errors.New("integer out of range")
 	errStringTooLong     = errors.New("string value too long")
 	errResultTooLarge    = errors.New("query result too large")
+	errLikeWork          = errors.New("LIKE work limit exceeded")
 )
 
 // Memory limits of expression evaluation. The server takes queries without
@@ -26,11 +27,17 @@ const (
 	maxTextValue   = 1 << 20  // bytes of one built string
 	maxRowScratch  = 8 << 20  // bytes built while evaluating one row
 	maxQueryValues = 64 << 20 // bytes of computed values kept by one query
+	// maxLikeSteps bounds the LIKE matching of one query to a few seconds; the
+	// wire protocol has no time limit.
+	maxLikeSteps = 400_000_000
+	// Matching steps and expression nodes between checks of the context.
+	likeCheckEvery = 4096
+	evalCheckEvery = 1024
 )
 
-// queryBudget is what is left of maxQueryValues. It travels in the context so
-// subqueries, derived tables, views and CTEs share it.
-type queryBudget struct{ remaining int }
+// queryBudget is what is left of maxQueryValues and maxLikeSteps. It travels in
+// the context so subqueries, derived tables, views and CTEs share it.
+type queryBudget struct{ remaining, likeSteps int }
 
 type budgetKey struct{}
 
@@ -38,7 +45,11 @@ func withBudget(ctx context.Context) context.Context {
 	if ctx.Value(budgetKey{}) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, budgetKey{}, &queryBudget{remaining: maxQueryValues})
+	return newBudget(ctx)
+}
+
+func newBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, budgetKey{}, &queryBudget{remaining: maxQueryValues, likeSteps: maxLikeSteps})
 }
 
 // charge accounts for a computed value that the query keeps.
@@ -57,6 +68,8 @@ func charge(ctx context.Context, v interface{}) error {
 
 // scalarEnv is what an expression is evaluated against.
 type scalarEnv struct {
+	ctx     context.Context
+	nodes   int // evaluated, to check ctx now and then
 	row     []interface{}
 	resolve func(string) (int, error)
 	now     time.Time // fixed on first use so a statement sees one instant
@@ -122,7 +135,7 @@ func computeScalars(ctx context.Context, stmt *ast.Select, rs *rowset, itemIdx [
 			bound[name] = idx
 		}
 	}
-	env := &scalarEnv{resolve: func(name string) (int, error) { return bound[name], nil }}
+	env := &scalarEnv{ctx: ctx, resolve: func(name string) (int, error) { return bound[name], nil }}
 
 	base := len(rs.cols)
 	rows := make([][]interface{}, len(rs.rows))
@@ -159,6 +172,11 @@ func computeScalars(ctx context.Context, stmt *ast.Select, rs *rowset, itemIdx [
 // through every operator but AND, OR, IS NULL and the functions that skip it.
 // Recursion is bounded by the parser's node limit.
 func (env *scalarEnv) eval(x *ast.ScalarExpr) (interface{}, error) {
+	if env.nodes++; env.nodes%evalCheckEvery == 0 {
+		if err := checkCtx(env.ctx); err != nil {
+			return nil, err
+		}
+	}
 	switch x.Kind {
 	case "literal":
 		return literalValue(x.Literal)
@@ -369,15 +387,41 @@ func (env *scalarEnv) evalLike(x *ast.ScalarExpr) (interface{}, error) {
 	if x.Op == "ILIKE" {
 		text, pattern = strings.ToLower(text), strings.ToLower(pattern)
 	}
-	return likeMatch(text, pattern) != x.Negate, nil
+	match, err := likeMatch(env.ctx, text, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return match != x.Negate, nil
+}
+
+// spendLike charges matching steps to the query and checks the context.
+func spendLike(ctx context.Context, steps int) error {
+	if b, ok := ctx.Value(budgetKey{}).(*queryBudget); ok {
+		if b.likeSteps -= steps; b.likeSteps < 0 {
+			return errLikeWork
+		}
+	}
+	return checkCtx(ctx)
 }
 
 // likeMatch matches % (any run), _ (one character) and backslash escapes. It
-// only ever backtracks to the last %, so it cannot go exponential.
-func likeMatch(text, pattern string) bool {
+// only ever backtracks to the last %, so it cannot go exponential, but it can
+// take text length times pattern length steps: they are metered.
+func likeMatch(ctx context.Context, text, pattern string) (bool, error) {
+	// Converting the operands costs work too.
+	if err := spendLike(ctx, len(text)+len(pattern)); err != nil {
+		return false, err
+	}
+	steps := 0
 	t, p := []rune(text), []rune(pattern)
 	ti, pi, star, mark := 0, 0, -1, 0
 	for ti < len(t) {
+		if steps++; steps == likeCheckEvery {
+			if err := spendLike(ctx, steps); err != nil {
+				return false, err
+			}
+			steps = 0
+		}
 		if pi < len(p) {
 			switch c := p[pi]; {
 			case c == '%':
@@ -401,7 +445,7 @@ func likeMatch(text, pattern string) bool {
 			}
 		}
 		if star < 0 {
-			return false
+			return false, spendLike(ctx, steps)
 		}
 		mark++
 		ti, pi = mark, star+1
@@ -409,7 +453,7 @@ func likeMatch(text, pattern string) bool {
 	for pi < len(p) && p[pi] == '%' {
 		pi++
 	}
-	return pi == len(p)
+	return pi == len(p), spendLike(ctx, steps)
 }
 
 // evalCase only evaluates the conditions it reaches and the branch it takes.

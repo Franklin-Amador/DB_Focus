@@ -1248,7 +1248,7 @@ func (p *Parser) parseCheckConstraint(name string) (*ast.CheckConstraint, error)
 	if !p.expect(TokenLParen) {
 		return nil, p.errorf("expected ( after CHECK")
 	}
-	start := p.cur.Pos
+	start := p.prevEnd // cur.Pos would drop a leading sign
 	expr, err := p.parseWhereOr()
 	if err != nil {
 		return nil, err
@@ -1450,7 +1450,7 @@ func (p *Parser) parseBeginEndBlock() ([]ast.Statement, string, error) {
 	if !p.expect(TokenBegin) {
 		return nil, "", p.errorf("expected BEGIN")
 	}
-	bodyStart := p.cur.Pos
+	bodyStart := p.prevEnd
 	body, err := p.parseStatementsBlock()
 	if err != nil {
 		return nil, "", err
