@@ -49,6 +49,10 @@ func (e *Executor) executeInsert(ctx context.Context, stmt *ast.Insert) (*Result
 		rows = [][]ast.Literal{stmt.Values}
 	}
 
+	if err := e.spendNestedWrite(ctx, table); err != nil {
+		return nil, err
+	}
+
 	qual := qualifiedName(schema, stmt.Table.Name)
 	count := 0
 	var insertErr error
@@ -306,7 +310,7 @@ func (e *Executor) executeUpdate(ctx context.Context, stmt *ast.Update) (*Result
 	}
 
 	// Perform update (all assignments applied to each matched row).
-	updateCount := e.performUpdate(table, where, matched, apply)
+	updateCount := e.performUpdate(ctx, table, where, matched, apply)
 	table.RebuildIndexes()
 
 	// Persist to storage
@@ -371,7 +375,7 @@ func (e *Executor) executeDelete(ctx context.Context, stmt *ast.Delete) (*Result
 	}
 
 	// Perform deletion
-	deleteCount := e.performDelete(table, where, matched)
+	deleteCount := e.performDelete(ctx, table, where, matched)
 	table.RebuildIndexes()
 
 	// Persist to storage
@@ -584,6 +588,9 @@ func matchRows(ctx context.Context, table *catalog.Table, where *ast.WhereClause
 		if err := checkCtx(ctx); err != nil {
 			return m, err
 		}
+		if err := spendWork(ctx, 1); err != nil { // the copy, WHERE or not
+			return m, err
+		}
 		ok, err := evalWhere(ctx, where, row, resolve)
 		if err != nil {
 			return m, err
@@ -614,40 +621,71 @@ func (e *Executor) matchForWrite(ctx context.Context, table *catalog.Table, wher
 		m, err := matchRows(ctx, table, resolved)
 		return resolved, m, err
 	}
+	if err := e.spendNestedWrite(ctx, table); err != nil {
+		return ctx, where, matchedRows{}, err
+	}
+	budget := budgetOf(ctx)
+	var before, after queryBudget
+	if budget != nil {
+		before = *budget
+	}
 	resolved, m, err := match(ctx)
+	if budget != nil {
+		after = *budget
+	}
 	if err != nil || !e.triggersEnabled || len(e.catalog.GetTriggers(qual, constants.TriggerBefore, event)) == 0 {
 		return ctx, resolved, m, err
 	}
 
-	// A trigger changes data, so from here on nothing is cancelled. It may also
-	// change the rows, so they are selected again, with a new work budget.
+	// A trigger changes data, so from here on nothing is cancelled; the budget
+	// still applies. It may also change the rows, so they are selected again,
+	// which the top statement does not pay twice.
 	ctx = context.WithoutCancel(ctx)
 	if err := e.executeTriggers(ctx, qual, constants.TriggerBefore, event, nil, nil); err != nil {
 		return ctx, nil, m, fmt.Errorf("BEFORE %s trigger failed: %w", event, err)
 	}
-	ctx = newBudget(ctx)
+	if budget != nil && nesting(ctx) == 0 {
+		budget.extend(before, after)
+	}
 	resolved, m, err = match(ctx)
 	return ctx, resolved, m, err
 }
 
+// spendNestedWrite charges a write made by a chained trigger or procedure for
+// saving the table, which rewrites all of it. It is called before writing.
+// First-level writes are free: failing a plain audit trigger halfway would
+// leave the change made and the audit incomplete, as there are no transactions.
+func (e *Executor) spendNestedWrite(ctx context.Context, table *catalog.Table) error {
+	if e.storage == nil || nesting(ctx) < 2 {
+		return nil
+	}
+	table.Mu().RLock()
+	rows := len(table.Rows)
+	table.Mu().RUnlock()
+	return spendWork(ctx, saveWork*nesting(ctx)+saveRowWork*rows)
+}
+
 // stillMatches reports whether a row selected by matchRows is still to be
 // written. Only a row changed since then (by a cascade or another statement) is
-// evaluated again.
-func stillMatches(m matchedRows, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) bool {
+// evaluated again, at the statement's expense. If that evaluation fails (budget
+// spent, a CAST of a concurrently changed value) the row stays selected: it did
+// match when selected, and dropping it or failing now would leave the statement
+// half done after its cascades.
+func stillMatches(ctx context.Context, m matchedRows, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) bool {
 	if !m.has(row) {
 		return false
 	}
 	if reflect.DeepEqual(m.byRow[&row[0]], row) {
 		return true
 	}
-	ok, err := evalWhere(context.Background(), where, row, resolve)
-	return err == nil && ok
+	ok, err := evalWhere(ctx, where, row, resolve)
+	return err != nil || ok
 }
 
 // performUpdate applies `apply` to the matched rows (all of them when there is
 // no WHERE), returning the number of rows changed. `apply` mutates a row in
 // place, setting each assigned column to its new value.
-func (e *Executor) performUpdate(table *catalog.Table, where *ast.WhereClause, matched matchedRows, apply func([]interface{})) int {
+func (e *Executor) performUpdate(ctx context.Context, table *catalog.Table, where *ast.WhereClause, matched matchedRows, apply func([]interface{})) int {
 	table.Mu().Lock()
 	defer table.Mu().Unlock()
 
@@ -655,7 +693,7 @@ func (e *Executor) performUpdate(table *catalog.Table, where *ast.WhereClause, m
 	resolve := columnResolver(table)
 	var selected []int
 	for i, row := range table.Rows {
-		if where == nil || stillMatches(matched, where, row, resolve) {
+		if where == nil || stillMatches(ctx, matched, where, row, resolve) {
 			selected = append(selected, i)
 		}
 	}
@@ -677,14 +715,14 @@ func columnResolver(table *catalog.Table) func(string) (int, bool) {
 // performDelete removes the matched rows (all of them when there is no WHERE).
 // Referential integrity is enforced beforehand by enforceDeleteReferences, so
 // this does pure row removal under the table lock.
-func (e *Executor) performDelete(table *catalog.Table, where *ast.WhereClause, matched matchedRows) int {
+func (e *Executor) performDelete(ctx context.Context, table *catalog.Table, where *ast.WhereClause, matched matchedRows) int {
 	table.Mu().Lock()
 	defer table.Mu().Unlock()
 
 	resolve := columnResolver(table)
 	kept := [][]interface{}{}
 	for _, row := range table.Rows {
-		if where != nil && !stillMatches(matched, where, row, resolve) {
+		if where != nil && !stillMatches(ctx, matched, where, row, resolve) {
 			kept = append(kept, row)
 		}
 	}

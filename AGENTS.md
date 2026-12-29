@@ -2027,3 +2027,13 @@ localhost:4444, base `postgres`, usuario `postgres`, password `4444`.
   (400M, unos 2 s), que es el único límite por el protocolo wire.
 - Pendiente: `- 5` (con espacio) pierde el signo en literales; `x LIKE 'a%'` sin paréntesis en la lista del
   `SELECT` devuelve NULL; `WHERE x LIKE ...` sobre una columna simple no está soportado.
+
+### Session: December 28, 2026 - Un presupuesto por sentencia de cliente
+
+- Todo lo anidado (triggers, procedimientos) comparte el presupuesto de la sentencia; la reevaluación bajo el
+  candado también se cobra, y si falla la fila sigue seleccionada. Tras los BEFORE, solo la sentencia superior
+  recibe una ampliación, igual a lo que costó la primera selección.
+- Nuevo tope de trabajo (20M unidades: nodos, filas, texto, sentencias anidadas y guardados anidados a disco,
+  estos multiplicados por la profundidad), vigente aunque ya no haya cancelación.
+- El cobro por guardar en disco solo se aplica a triggers encadenados (anidamiento >= 2): cobrar el primer nivel
+  hacía fallar una auditoría `FOR EACH ROW` hacia las 2500 filas y, al no haber transacciones, la dejaba a medias.

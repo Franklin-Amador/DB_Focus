@@ -19,6 +19,7 @@ var (
 	errStringTooLong     = errors.New("string value too long")
 	errResultTooLarge    = errors.New("query result too large")
 	errLikeWork          = errors.New("LIKE work limit exceeded")
+	errWorkLimit         = errors.New("query work limit exceeded")
 )
 
 // Memory limits of expression evaluation. The server takes queries without
@@ -30,26 +31,79 @@ const (
 	// maxLikeSteps bounds the LIKE matching of one query to a few seconds; the
 	// wire protocol has no time limit.
 	maxLikeSteps = 400_000_000
+	// maxWork bounds everything a statement evaluates, triggers included, also
+	// after it can no longer be cancelled. A unit is an expression node, a
+	// predicate on a row, or workBytes of text; a nested statement costs more.
+	maxWork       = 20_000_000
+	workBytes     = 64
+	statementWork = 100
+	// Saving a table to disk rewrites it: a few milliseconds, plus some
+	// microseconds per row. Only chained writes pay it (see spendNestedWrite);
+	// saveWork is multiplied by the nesting depth, so deep chains run out early.
+	saveWork    = 4000
+	saveRowWork = 4
 	// Matching steps and expression nodes between checks of the context.
 	likeCheckEvery = 4096
 	evalCheckEvery = 1024
 )
 
-// queryBudget is what is left of maxQueryValues and maxLikeSteps. It travels in
-// the context so subqueries, derived tables, views and CTEs share it.
-type queryBudget struct{ remaining, likeSteps int }
+// queryBudget is what is left of the limits of one client statement. It travels
+// in the context so subqueries, views, triggers, procedures and anything else
+// nested in the statement share it.
+type queryBudget struct {
+	remaining, likeSteps, work int
+	extended                   bool // see queryBudget.extend
+}
+
+// extend grants again what was spent since before, once per statement, for
+// selecting the rows of a write a second time after its BEFORE triggers.
+func (b *queryBudget) extend(before, after queryBudget) {
+	if b.extended {
+		return
+	}
+	b.extended = true
+	b.remaining += before.remaining - after.remaining
+	b.likeSteps += before.likeSteps - after.likeSteps
+	b.work += before.work - after.work
+}
 
 type budgetKey struct{}
 
-func withBudget(ctx context.Context) context.Context {
-	if ctx.Value(budgetKey{}) != nil {
-		return ctx
-	}
-	return newBudget(ctx)
-}
+// nestedKey holds how deep a statement run by another statement is nested.
+type nestedKey struct{}
 
 func newBudget(ctx context.Context) context.Context {
-	return context.WithValue(ctx, budgetKey{}, &queryBudget{remaining: maxQueryValues, likeSteps: maxLikeSteps})
+	return context.WithValue(ctx, budgetKey{}, &queryBudget{remaining: maxQueryValues, likeSteps: maxLikeSteps, work: maxWork})
+}
+
+func budgetOf(ctx context.Context) *queryBudget {
+	b, _ := ctx.Value(budgetKey{}).(*queryBudget)
+	return b
+}
+
+func nesting(ctx context.Context) int {
+	depth, _ := ctx.Value(nestedKey{}).(int)
+	return depth
+}
+
+// statementContext gives a client statement its budget; a nested one shares it
+// and pays for running.
+func statementContext(ctx context.Context) (context.Context, error) {
+	if budgetOf(ctx) == nil {
+		return newBudget(ctx), nil
+	}
+	ctx = context.WithValue(ctx, nestedKey{}, nesting(ctx)+1)
+	return ctx, spendWork(ctx, statementWork)
+}
+
+// spendWork charges units of general work to the statement.
+func spendWork(ctx context.Context, units int) error {
+	if b := budgetOf(ctx); b != nil {
+		if b.work -= units; b.work < 0 {
+			return errWorkLimit
+		}
+	}
+	return nil
 }
 
 // charge accounts for a computed value that the query keeps.
@@ -172,6 +226,17 @@ func computeScalars(ctx context.Context, stmt *ast.Select, rs *rowset, itemIdx [
 // through every operator but AND, OR, IS NULL and the functions that skip it.
 // Recursion is bounded by the parser's node limit.
 func (env *scalarEnv) eval(x *ast.ScalarExpr) (interface{}, error) {
+	if err := spendWork(env.ctx, 1); err != nil {
+		return nil, err
+	}
+	v, err := env.evalNode(x)
+	if s, ok := v.(string); ok && err == nil {
+		err = spendWork(env.ctx, len(s)/workBytes)
+	}
+	return v, err
+}
+
+func (env *scalarEnv) evalNode(x *ast.ScalarExpr) (interface{}, error) {
 	if env.nodes++; env.nodes%evalCheckEvery == 0 {
 		if err := checkCtx(env.ctx); err != nil {
 			return nil, err

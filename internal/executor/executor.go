@@ -52,7 +52,10 @@ func (e *Executor) Execute(ctx context.Context, stmt ast.Statement) (*Result, er
 		return nil, err
 	}
 
-	ctx = withBudget(ctx)
+	ctx, err := statementContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if res, err, ok := e.dispatch(ctx, stmt); ok {
 		return res, err
 	}

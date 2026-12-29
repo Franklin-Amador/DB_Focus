@@ -30,6 +30,10 @@ func evalWhere(ctx context.Context, where *ast.WhereClause, row []interface{}, r
 		return evalWhere(ctx, where.Right, row, resolve)
 	}
 
+	if err := spendWork(ctx, leafWork(where, row, resolve)); err != nil {
+		return false, err
+	}
+
 	// Constant leaves produced by subquery pre-resolution (resolveSubqueries):
 	// a non-correlated EXISTS collapses to a constant truth value.
 	switch where.Operator {
@@ -91,6 +95,19 @@ func evalWhere(ctx context.Context, where *ast.WhereClause, row []interface{}, r
 		return compareCells(cell, where.Value.Value) >= 0 && compareCells(cell, where.Value2.Value) <= 0, nil
 	}
 	return whereMatches(row[idx], where.Operator, where.Value.Value), nil
+}
+
+// leafWork is what comparing one row against a plain predicate costs.
+func leafWork(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) int {
+	units := 1 + len(where.ValueList)/8
+	if where.Expr == nil && where.Column.Name != "" {
+		if idx, ok := resolve(where.Column.Name); ok && idx >= 0 && idx < len(row) {
+			if s, isText := row[idx].(string); isText {
+				units += len(s) / workBytes
+			}
+		}
+	}
+	return units
 }
 
 // evalExprLeaf evaluates a predicate whose left side is an expression

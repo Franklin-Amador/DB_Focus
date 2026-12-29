@@ -52,6 +52,9 @@ func (e *Executor) enforceRowChecks(ctx context.Context, table *catalog.Table, r
 		if err != nil {
 			return err
 		}
+		if err := spendWork(ctx, 1); err != nil {
+			return err
+		}
 		ok, err := evalCheckPredicate(ctx, pred, row, resolve)
 		if err != nil {
 			return fmt.Errorf("CHECK constraint %s: %w", checkLabel(c), err)
