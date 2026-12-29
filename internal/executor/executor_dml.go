@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -48,6 +49,10 @@ func (e *Executor) executeInsert(ctx context.Context, stmt *ast.Insert) (*Result
 		rows = [][]ast.Literal{stmt.Values}
 	}
 
+	if err := e.spendNestedWrite(ctx, table); err != nil {
+		return nil, err
+	}
+
 	qual := qualifiedName(schema, stmt.Table.Name)
 	count := 0
 	var insertErr error
@@ -68,7 +73,7 @@ func (e *Executor) executeInsert(ctx context.Context, stmt *ast.Insert) (*Result
 		}
 
 		// Enforce CHECK constraints against the full row before inserting it.
-		if err := e.enforceRowChecks(table, values); err != nil {
+		if err := e.enforceRowChecks(ctx, table, values); err != nil {
 			insertErr = err
 			break
 		}
@@ -216,24 +221,10 @@ func (e *Executor) executeUpdate(ctx context.Context, stmt *ast.Update) (*Result
 		return nil, err
 	}
 
-	// Execute BEFORE UPDATE triggers
-	if e.triggersEnabled {
-		qual := qualifiedName(schema, stmt.Table.Name)
-		if err := e.executeTriggers(ctx, qual, constants.TriggerBefore, constants.TriggerUpdate, nil, nil); err != nil {
-			return nil, fmt.Errorf("BEFORE UPDATE trigger failed: %w", err)
-		}
-	}
-
-	// Pre-resolve any (non-correlated) subqueries in the WHERE into concrete
-	// values before touching the table, so the rest of the UPDATE path evaluates
-	// a subquery-free predicate (no inner SELECT runs while the write lock is held).
-	where := stmt.Where
-	if whereHasSubquery(where) {
-		resolved, err := e.resolveSubqueries(ctx, where)
-		if err != nil {
-			return nil, err
-		}
-		where = resolved
+	// The WHERE is evaluated once, before anything is changed or fired.
+	ctx, where, matched, err := e.matchForWrite(ctx, table, stmt.Where, qualifiedName(schema, stmt.Table.Name), constants.TriggerUpdate)
+	if err != nil {
+		return nil, err
 	}
 
 	// Resolve every SET assignment to (column index, value). An UPDATE may set
@@ -255,17 +246,21 @@ func (e *Executor) executeUpdate(ctx context.Context, stmt *ast.Update) (*Result
 		}
 		newVal := literalCell(a.Value)
 
-		// Per-column constraint, uniqueness and referential-action checks.
+		// Per-column constraint and uniqueness checks.
 		if err := e.validateUpdateConstraints(table, a.Column.Name, colIdx, newVal); err != nil {
 			return nil, err
 		}
-		if err := e.validateUpdateUniqueness(table, where, a.Column.Name, colIdx, newVal); err != nil {
-			return nil, err
-		}
-		if err := e.enforceUpdateReferences(schema, stmt.Table.Name, table, where, a.Column.Name, newVal); err != nil {
+		if err := e.validateUpdateUniqueness(table, matched, a.Column.Name, colIdx, newVal); err != nil {
 			return nil, err
 		}
 		setOps = append(setOps, setOp{colIdx: colIdx, value: newVal})
+	}
+	apply := func(row []interface{}) {
+		for _, op := range setOps {
+			if op.colIdx >= 0 && op.colIdx < len(row) {
+				row[op.colIdx] = op.value
+			}
+		}
 	}
 
 	// Reject updates that would create a duplicate key in a UNIQUE INDEX (covers
@@ -275,49 +270,47 @@ func (e *Executor) executeUpdate(ctx context.Context, stmt *ast.Update) (*Result
 	for _, op := range setOps {
 		newVals[op.colIdx] = op.value
 	}
-	if err := e.validateUpdateUniqueIndexes(table, where, newVals); err != nil {
+	if err := e.validateUpdateUniqueIndexes(table, matched, newVals); err != nil {
 		return nil, err
 	}
 
 	// Enforce CHECK constraints against the post-update image of each affected row.
-	if err := e.checkRowsAfterUpdate(table, where, func(row []interface{}) {
-		for _, op := range setOps {
-			if op.colIdx >= 0 && op.colIdx < len(row) {
-				row[op.colIdx] = op.value
-			}
-		}
-	}); err != nil {
+	if err := e.checkRowsAfterUpdate(ctx, table, matched.rows, apply); err != nil {
 		return nil, err
 	}
 
-	// Snapshot the affected rows before mutating so AFTER triggers can see the
-	// OLD (pre-update) and NEW (post-update) images. NEW mirrors what
-	// performUpdate writes: every assigned column set to its new value.
+	// Referential actions of every assignment are checked, and only then
+	// applied: nothing has changed if any of them blocks.
+	var cascades []func() error
+	for i, a := range assignments {
+		cascade, err := e.enforceUpdateReferences(schema, stmt.Table.Name, table, matched.rows, a.Column.Name, setOps[i].value)
+		if err != nil {
+			return nil, err
+		}
+		cascades = append(cascades, cascade)
+	}
+
+	// AFTER triggers see the OLD (pre-update) and NEW (post-update) images.
 	var oldRows, newRows [][]interface{}
 	if e.triggersEnabled {
-		oldRows, _ = e.snapshotMatchedRows(table, where)
+		oldRows = matched.rows
 		for _, r := range oldRows {
 			nr := append([]interface{}(nil), r...)
-			for _, op := range setOps {
-				if op.colIdx >= 0 && op.colIdx < len(nr) {
-					nr[op.colIdx] = op.value
-				}
-			}
+			apply(nr)
 			newRows = append(newRows, nr)
 		}
 	}
 
-	// Perform update (all assignments applied to each matched row).
-	updateCount, err := e.performUpdate(table, where, func(row []interface{}) {
-		for _, op := range setOps {
-			if op.colIdx >= 0 && op.colIdx < len(row) {
-				row[op.colIdx] = op.value
-			}
+	// From here on changes are made, so the statement is no longer cancelled.
+	ctx = context.WithoutCancel(ctx)
+	for _, cascade := range cascades {
+		if err := cascade(); err != nil {
+			return nil, err
 		}
-	})
-	if err != nil {
-		return nil, err
 	}
+
+	// Perform update (all assignments applied to each matched row).
+	updateCount := e.performUpdate(ctx, table, where, matched, apply)
 	table.RebuildIndexes()
 
 	// Persist to storage
@@ -360,44 +353,29 @@ func (e *Executor) executeDelete(ctx context.Context, stmt *ast.Delete) (*Result
 		return nil, err
 	}
 
-	// Execute BEFORE DELETE triggers
-	if e.triggersEnabled {
-		qual := qualifiedName(schema, stmt.Table.Name)
-		if err := e.executeTriggers(ctx, qual, constants.TriggerBefore, constants.TriggerDelete, nil, nil); err != nil {
-			return nil, fmt.Errorf("BEFORE DELETE trigger failed: %w", err)
-		}
-	}
-
-	// Pre-resolve any (non-correlated) subqueries in the WHERE into concrete
-	// values so no inner SELECT runs while the table lock is held.
-	where := stmt.Where
-	if whereHasSubquery(where) {
-		resolved, err := e.resolveSubqueries(ctx, where)
-		if err != nil {
-			return nil, err
-		}
-		where = resolved
+	// The WHERE is evaluated once, before anything is changed or fired.
+	ctx, where, matched, err := e.matchForWrite(ctx, table, stmt.Where, qualifiedName(schema, stmt.Table.Name), constants.TriggerDelete)
+	if err != nil {
+		return nil, err
 	}
 
 	// Enforce ON DELETE referential actions (RESTRICT by default) before removing
 	// any parent rows. This runs without holding the table lock, so it works for
 	// self-referencing tables and can cascade / set null across children.
-	if err := e.enforceDeleteReferences(schema, stmt.Table.Name, table, where); err != nil {
+	if err := e.enforceDeleteReferences(schema, stmt.Table.Name, table, matched.rows); err != nil {
 		return nil, err
 	}
+	// From here on changes are made, so the statement is no longer cancelled.
+	ctx = context.WithoutCancel(ctx)
 
-	// Snapshot the rows about to be deleted so AFTER triggers can see the OLD
-	// image (NEW is nil for DELETE).
+	// AFTER triggers see the OLD image (NEW is nil for DELETE).
 	var oldRows [][]interface{}
 	if e.triggersEnabled {
-		oldRows, _ = e.snapshotMatchedRows(table, where)
+		oldRows = matched.rows
 	}
 
 	// Perform deletion
-	deleteCount, err := e.performDelete(table, where)
-	if err != nil {
-		return nil, err
-	}
+	deleteCount := e.performDelete(ctx, table, where, matched)
 	table.RebuildIndexes()
 
 	// Persist to storage
@@ -466,7 +444,7 @@ func (e *Executor) validateUpdateConstraints(table *catalog.Table, colName strin
 // performs, which UPDATE previously skipped (so `UPDATE t SET id = 2 WHERE id = 1`
 // could create two rows with id = 2). It must run before performUpdate and takes
 // only a read lock, so it does not nest with the write lock there.
-func (e *Executor) validateUpdateUniqueness(table *catalog.Table, where *ast.WhereClause, colName string, colIdx int, newVal interface{}) error {
+func (e *Executor) validateUpdateUniqueness(table *catalog.Table, matched matchedRows, colName string, colIdx int, newVal interface{}) error {
 	kind := ""
 	for _, c := range table.Constraints {
 		if c.ColumnName != colName {
@@ -484,8 +462,6 @@ func (e *Executor) validateUpdateUniqueness(table *catalog.Table, where *ast.Whe
 		return nil
 	}
 
-	resolve := columnResolver(table)
-
 	table.Mu().RLock()
 	defer table.Mu().RUnlock()
 
@@ -495,11 +471,7 @@ func (e *Executor) validateUpdateUniqueness(table *catalog.Table, where *ast.Whe
 			continue
 		}
 		val := row[colIdx]
-		matched, err := evalWhere(where, row, resolve)
-		if err != nil {
-			return err
-		}
-		if matched {
+		if matched.has(row) {
 			val = newVal
 		}
 		key := fmt.Sprintf("%v", val)
@@ -520,11 +492,10 @@ func (e *Executor) validateUpdateUniqueness(table *catalog.Table, where *ast.Whe
 // rest keep theirs) and fails on the first collision. newVals maps a column
 // index to its new value. Multi-column unique indexes are handled. It takes only
 // a read lock, matching the engine's other UPDATE pre-checks.
-func (e *Executor) validateUpdateUniqueIndexes(table *catalog.Table, where *ast.WhereClause, newVals map[int]interface{}) error {
+func (e *Executor) validateUpdateUniqueIndexes(table *catalog.Table, matched matchedRows, newVals map[int]interface{}) error {
 	if len(table.Indexes) == 0 {
 		return nil
 	}
-	resolve := columnResolver(table)
 
 	table.Mu().RLock()
 	defer table.Mu().RUnlock()
@@ -549,12 +520,8 @@ func (e *Executor) validateUpdateUniqueIndexes(table *catalog.Table, where *ast.
 
 		seen := make(map[string]bool, len(table.Rows))
 		for _, row := range table.Rows {
-			matched, err := evalWhere(where, row, resolve)
-			if err != nil {
-				return err
-			}
 			proj := row
-			if matched {
+			if matched.has(row) {
 				proj = make([]interface{}, len(row))
 				copy(proj, row)
 				for ci, v := range newVals {
@@ -599,36 +566,141 @@ func (e *Executor) validateForeignKey(refTable, refCol string, value interface{}
 	return fmt.Errorf("foreign key violation: value %v not found in %s(%s)", value, refTable, refCol)
 }
 
-// performUpdate applies `apply` to every row selected by `where` (or all rows
-// when there is none), returning the number of rows changed. `apply` mutates a
-// row in place, setting each assigned column to its new value.
-func (e *Executor) performUpdate(table *catalog.Table, where *ast.WhereClause, apply func([]interface{})) (int, error) {
+// matchedRows are the rows a write selected: copies in table order, and the
+// same copies keyed by the identity of the stored row.
+type matchedRows struct {
+	rows  [][]interface{}
+	byRow map[*interface{}][]interface{}
+}
+
+func (m matchedRows) has(row []interface{}) bool {
+	return len(row) > 0 && m.byRow[&row[0]] != nil
+}
+
+// matchRows evaluates where against every row without changing anything.
+func matchRows(ctx context.Context, table *catalog.Table, where *ast.WhereClause) (matchedRows, error) {
+	m := matchedRows{byRow: map[*interface{}][]interface{}{}}
+	resolve := columnResolver(table)
+	table.Mu().RLock()
+	defer table.Mu().RUnlock()
+
+	for _, row := range table.Rows {
+		if err := checkCtx(ctx); err != nil {
+			return m, err
+		}
+		if err := spendWork(ctx, 1); err != nil { // the copy, WHERE or not
+			return m, err
+		}
+		ok, err := evalWhere(ctx, where, row, resolve)
+		if err != nil {
+			return m, err
+		}
+		if ok && len(row) > 0 {
+			old := append([]interface{}(nil), row...)
+			m.rows = append(m.rows, old)
+			m.byRow[&row[0]] = old
+		}
+	}
+	return m, nil
+}
+
+// matchForWrite selects the rows of an UPDATE or DELETE and runs its BEFORE
+// triggers, which only fire if the WHERE evaluates on every row. It returns the
+// context the statement continues with and the WHERE without subqueries.
+func (e *Executor) matchForWrite(ctx context.Context, table *catalog.Table, where *ast.WhereClause, qual, event string) (context.Context, *ast.WhereClause, matchedRows, error) {
+	// Subqueries are resolved up front so no inner SELECT runs while the table
+	// lock is held.
+	match := func(ctx context.Context) (*ast.WhereClause, matchedRows, error) {
+		resolved := where
+		if whereHasSubquery(resolved) {
+			var err error
+			if resolved, err = e.resolveSubqueries(ctx, resolved); err != nil {
+				return nil, matchedRows{}, err
+			}
+		}
+		m, err := matchRows(ctx, table, resolved)
+		return resolved, m, err
+	}
+	if err := e.spendNestedWrite(ctx, table); err != nil {
+		return ctx, where, matchedRows{}, err
+	}
+	budget := budgetOf(ctx)
+	var before, after queryBudget
+	if budget != nil {
+		before = *budget
+	}
+	resolved, m, err := match(ctx)
+	if budget != nil {
+		after = *budget
+	}
+	if err != nil || !e.triggersEnabled || len(e.catalog.GetTriggers(qual, constants.TriggerBefore, event)) == 0 {
+		return ctx, resolved, m, err
+	}
+
+	// A trigger changes data, so from here on nothing is cancelled; the budget
+	// still applies. It may also change the rows, so they are selected again,
+	// which the top statement does not pay twice.
+	ctx = context.WithoutCancel(ctx)
+	if err := e.executeTriggers(ctx, qual, constants.TriggerBefore, event, nil, nil); err != nil {
+		return ctx, nil, m, fmt.Errorf("BEFORE %s trigger failed: %w", event, err)
+	}
+	if budget != nil && nesting(ctx) == 0 {
+		budget.extend(before, after)
+	}
+	resolved, m, err = match(ctx)
+	return ctx, resolved, m, err
+}
+
+// spendNestedWrite charges a write made by a chained trigger or procedure for
+// saving the table, which rewrites all of it. It is called before writing.
+// First-level writes are free: failing a plain audit trigger halfway would
+// leave the change made and the audit incomplete, as there are no transactions.
+func (e *Executor) spendNestedWrite(ctx context.Context, table *catalog.Table) error {
+	if e.storage == nil || nesting(ctx) < 2 {
+		return nil
+	}
+	table.Mu().RLock()
+	rows := len(table.Rows)
+	table.Mu().RUnlock()
+	return spendWork(ctx, saveWork*nesting(ctx)+saveRowWork*rows)
+}
+
+// stillMatches reports whether a row selected by matchRows is still to be
+// written. Only a row changed since then (by a cascade or another statement) is
+// evaluated again, at the statement's expense. If that evaluation fails (budget
+// spent, a CAST of a concurrently changed value) the row stays selected: it did
+// match when selected, and dropping it or failing now would leave the statement
+// half done after its cascades.
+func stillMatches(ctx context.Context, m matchedRows, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) bool {
+	if !m.has(row) {
+		return false
+	}
+	if reflect.DeepEqual(m.byRow[&row[0]], row) {
+		return true
+	}
+	ok, err := evalWhere(ctx, where, row, resolve)
+	return err != nil || ok
+}
+
+// performUpdate applies `apply` to the matched rows (all of them when there is
+// no WHERE), returning the number of rows changed. `apply` mutates a row in
+// place, setting each assigned column to its new value.
+func (e *Executor) performUpdate(ctx context.Context, table *catalog.Table, where *ast.WhereClause, matched matchedRows, apply func([]interface{})) int {
 	table.Mu().Lock()
 	defer table.Mu().Unlock()
 
-	updateCount := 0
-
-	if where != nil {
-		resolve := columnResolver(table)
-		for i := range table.Rows {
-			ok, err := evalWhere(where, table.Rows[i], resolve)
-			if err != nil {
-				return 0, err
-			}
-			if ok {
-				apply(table.Rows[i])
-				updateCount++
-			}
-		}
-	} else {
-		// Update all rows
-		updateCount = len(table.Rows)
-		for i := range table.Rows {
-			apply(table.Rows[i])
+	// Select every row before writing any.
+	resolve := columnResolver(table)
+	var selected []int
+	for i, row := range table.Rows {
+		if where == nil || stillMatches(ctx, matched, where, row, resolve) {
+			selected = append(selected, i)
 		}
 	}
-
-	return updateCount, nil
+	for _, i := range selected {
+		apply(table.Rows[i])
+	}
+	return len(selected)
 }
 
 // columnResolver returns a resolver that maps a column name to its index in
@@ -640,34 +712,21 @@ func columnResolver(table *catalog.Table) func(string) (int, bool) {
 	}
 }
 
-// performDelete removes the rows selected by the statement's WHERE clause (or
-// all rows when there is none). Referential integrity is enforced beforehand by
-// enforceDeleteReferences, so this does pure row removal under the table lock.
-func (e *Executor) performDelete(table *catalog.Table, where *ast.WhereClause) (int, error) {
+// performDelete removes the matched rows (all of them when there is no WHERE).
+// Referential integrity is enforced beforehand by enforceDeleteReferences, so
+// this does pure row removal under the table lock.
+func (e *Executor) performDelete(ctx context.Context, table *catalog.Table, where *ast.WhereClause, matched matchedRows) int {
 	table.Mu().Lock()
 	defer table.Mu().Unlock()
 
-	if where == nil {
-		deleteCount := len(table.Rows)
-		table.Rows = [][]interface{}{}
-		return deleteCount, nil
-	}
-
 	resolve := columnResolver(table)
-	deleteCount := 0
-	newRows := [][]interface{}{}
+	kept := [][]interface{}{}
 	for _, row := range table.Rows {
-		matched, err := evalWhere(where, row, resolve)
-		if err != nil {
-			return 0, err
-		}
-		if matched {
-			deleteCount++
-		} else {
-			newRows = append(newRows, row)
+		if where != nil && !stillMatches(ctx, matched, where, row, resolve) {
+			kept = append(kept, row)
 		}
 	}
-	table.Rows = newRows
-
-	return deleteCount, nil
+	deleted := len(table.Rows) - len(kept)
+	table.Rows = kept
+	return deleted
 }

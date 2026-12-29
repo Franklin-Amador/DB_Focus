@@ -114,8 +114,42 @@ func (e *Executor) substituteParameters(stmt ast.Statement, paramValues map[stri
 		return e.substituteUpdateParameters(s, paramValues)
 	case *ast.Delete:
 		return e.substituteDeleteParameters(s, paramValues)
+	case *ast.Select:
+		return substituteSelectParameters(s, paramValues)
 	}
 	return stmt
+}
+
+// substituteSelectParameters binds parameters (and trigger NEW./OLD.
+// references) used inside the scalar expressions of a select list. The
+// original AST is not mutated.
+func substituteSelectParameters(stmt *ast.Select, paramValues map[string]string) *ast.Select {
+	newStmt := *stmt
+	newStmt.Columns = append([]ast.Identifier(nil), stmt.Columns...)
+	for i := range newStmt.Columns {
+		newStmt.Columns[i].Expr = substituteScalar(newStmt.Columns[i].Expr, paramValues)
+	}
+	return &newStmt
+}
+
+func substituteScalar(x *ast.ScalarExpr, paramValues map[string]string) *ast.ScalarExpr {
+	if x == nil {
+		return nil
+	}
+	if x.Kind == "column" {
+		if v, ok := paramValues[x.Column]; ok {
+			return &ast.ScalarExpr{Kind: "literal", Literal: inferLiteralType(v)}
+		}
+		return x
+	}
+	cp := *x
+	cp.Left = substituteScalar(x.Left, paramValues)
+	cp.Args = make([]*ast.ScalarExpr, len(x.Args))
+	for i, a := range x.Args {
+		cp.Args[i] = substituteScalar(a, paramValues)
+	}
+	cp.Right = substituteScalar(x.Right, paramValues)
+	return &cp
 }
 
 // substituteInsertParameters substitutes parameters in an INSERT statement,
@@ -197,6 +231,7 @@ func (e *Executor) substituteWhereClause(where *ast.WhereClause, paramValues map
 	}
 
 	newWhere := *where
+	newWhere.Expr = substituteScalar(where.Expr, paramValues)
 
 	// Substitute value in WHERE clause
 	if where.Value.Kind == "identifier" {

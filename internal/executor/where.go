@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -10,12 +11,12 @@ import (
 // evalWhere evaluates a (possibly compound) WHERE predicate tree against a row.
 // resolve maps a column name to its index within the row, reporting ok=false
 // when the column is unknown. A nil clause matches everything.
-func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
+func evalWhere(ctx context.Context, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) (bool, error) {
 	if where == nil {
 		return true, nil
 	}
 	if where.Conj != "" {
-		left, err := evalWhere(where.Left, row, resolve)
+		left, err := evalWhere(ctx, where.Left, row, resolve)
 		if err != nil {
 			return false, err
 		}
@@ -26,7 +27,11 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 		if where.Conj == "AND" && !left {
 			return false, nil
 		}
-		return evalWhere(where.Right, row, resolve)
+		return evalWhere(ctx, where.Right, row, resolve)
+	}
+
+	if err := spendWork(ctx, leafWork(where, row, resolve)); err != nil {
+		return false, err
 	}
 
 	// Constant leaves produced by subquery pre-resolution (resolveSubqueries):
@@ -44,6 +49,16 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 	// in that clause.
 	if where.Operator == "EXISTS" || where.Sub != nil {
 		return false, fmt.Errorf("subqueries are not supported in this clause")
+	}
+
+	if where.Expr != nil {
+		for _, lit := range append([]ast.Literal{where.Value, where.Value2}, where.ValueList...) {
+			if lit.Kind == "identifier" {
+				return false, fmt.Errorf("only literals can be compared with an expression, got %s", lit.Value)
+			}
+		}
+		match, _, err := evalExprLeaf(ctx, where, row, resolve, func(lit ast.Literal) interface{} { return literalCell(lit) })
+		return match, err
 	}
 
 	// IN with a literal list: col IN (v1, v2, ...) / NOT IN (...).
@@ -80,6 +95,65 @@ func evalWhere(where *ast.WhereClause, row []interface{}, resolve func(string) (
 		return compareCells(cell, where.Value.Value) >= 0 && compareCells(cell, where.Value2.Value) <= 0, nil
 	}
 	return whereMatches(row[idx], where.Operator, where.Value.Value), nil
+}
+
+// leafWork is what comparing one row against a plain predicate costs.
+func leafWork(where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool)) int {
+	units := 1 + len(where.ValueList)/8
+	if where.Expr == nil && where.Column.Name != "" {
+		if idx, ok := resolve(where.Column.Name); ok && idx >= 0 && idx < len(row) {
+			if s, isText := row[idx].(string); isText {
+				units += len(s) / workBytes
+			}
+		}
+	}
+	return units
+}
+
+// evalExprLeaf evaluates a predicate whose left side is an expression
+// (precio * 2 > 100). unknown reports a NULL left side, which matches nothing
+// in WHERE and passes a CHECK. operand reads a right-hand literal.
+func evalExprLeaf(ctx context.Context, where *ast.WhereClause, row []interface{}, resolve func(string) (int, bool), operand func(ast.Literal) interface{}) (match, unknown bool, err error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, false, err
+	}
+	env := &scalarEnv{ctx: ctx, row: row, resolve: func(name string) (int, error) {
+		idx, ok := resolve(name)
+		if !ok {
+			return -1, fmt.Errorf("column %s not found", name)
+		}
+		return idx, nil
+	}}
+	if err := checkArity(where.Expr); err != nil {
+		return false, false, err
+	}
+	v, err := env.eval(where.Expr)
+	if err != nil || v == nil {
+		return false, v == nil, err
+	}
+	if where.Operator == "IN" {
+		found := false
+		for _, lit := range where.ValueList {
+			if lit.Kind != "null" && compareCells(v, operand(lit)) == 0 {
+				found = true
+				break
+			}
+		}
+		return found != where.Negate, false, nil
+	}
+	right := []ast.Literal{where.Value}
+	if where.Operator == "BETWEEN" {
+		right = append(right, where.Value2)
+	}
+	for _, lit := range right {
+		if lit.Kind == "null" {
+			return false, false, nil
+		}
+	}
+	if where.Operator == "BETWEEN" {
+		return compareCells(v, operand(where.Value)) >= 0 && compareCells(v, operand(where.Value2)) <= 0, false, nil
+	}
+	return whereMatches(v, where.Operator, operand(where.Value)), false, nil
 }
 
 // whereMatches reports whether a stored cell satisfies `cell <op> target`.

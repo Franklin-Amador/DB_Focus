@@ -9,6 +9,9 @@ type Lexer struct {
 	input string
 	pos   int
 	ch    byte
+	// arith makes the lexer emit arithmetic operator tokens. It is only set
+	// while a select-list item is being tried as a scalar expression.
+	arith bool
 }
 
 func NewLexer(input string) *Lexer {
@@ -30,8 +33,24 @@ func (l *Lexer) readQuotedIdent() string {
 	return s
 }
 
+// NextToken returns the next token, recording where it ends.
 func (l *Lexer) NextToken() Token {
+	tok := l.scanToken()
+	for tok.Type == tokenSkip { // a loop, so junk input cannot grow the stack
+		tok = l.scanToken()
+	}
+	tok.End = min(l.pos, len(l.input))
+	return tok
+}
+
+func (l *Lexer) scanToken() Token {
 	l.skipWhitespace()
+
+	if l.arith {
+		if tok, ok := l.scanArith(); ok {
+			return tok
+		}
+	}
 
 	tok := Token{Pos: l.pos}
 
@@ -71,7 +90,7 @@ func (l *Lexer) NextToken() Token {
 		}
 		// Not a valid dollar-quote (e.g. a lone $): skip it and get next token.
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	case '\'':
 		tok.Type = TokenString
 		tok.Literal = l.readString()
@@ -89,7 +108,7 @@ func (l *Lexer) NextToken() Token {
 		}
 		// Single : is not valid SQL operator - skip it
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	case '<':
 		if l.pos+1 < len(l.input) && l.input[l.pos+1] == '>' {
 			l.readChar()
@@ -126,7 +145,7 @@ func (l *Lexer) NextToken() Token {
 		} else {
 			// Bare '!' is not a valid operator - skip it
 			l.readChar()
-			return l.NextToken()
+			return Token{Type: tokenSkip}
 		}
 	case '"':
 		tok.Type = TokenIdent
@@ -148,7 +167,7 @@ func (l *Lexer) NextToken() Token {
 			return tok
 		}
 		l.readChar()
-		return l.NextToken()
+		return Token{Type: tokenSkip}
 	default:
 		if isLetter(l.ch) {
 			literal := l.readIdentifier()

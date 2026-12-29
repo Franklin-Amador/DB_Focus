@@ -240,10 +240,10 @@ func main() {
 	expectRows(ctx, exe,
 		"SELECT categoria, ROW_NUMBER() OVER (ORDER BY id) * 2 AS x FROM ventas WHERE categoria = 'C'",
 		[]string{"C|<nil>"})
-	// ORDER BY on a placeholder alias is ignored instead of failing.
+	// A literal select item carries its value and ORDER BY may name its alias.
 	expectRows(ctx, exe,
 		"SELECT 1 AS one, categoria FROM ventas WHERE categoria = 'A' ORDER BY one",
-		[]string{"<nil>|A", "<nil>|A"})
+		[]string{"1|A", "1|A"})
 	// Cumulative accumulators for every aggregate kind.
 	expectRows(ctx, exe,
 		"SELECT monto, COUNT(*) OVER (ORDER BY monto) AS c, AVG(monto) OVER (ORDER BY monto) AS av, MAX(monto) OVER (ORDER BY monto) AS mx, MIN(monto) OVER (ORDER BY monto DESC) AS mn FROM ventas WHERE categoria = 'A' ORDER BY monto",

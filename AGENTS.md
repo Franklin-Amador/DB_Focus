@@ -1997,3 +1997,43 @@ test-users) ✅; build/vet/test + 46 integraciones ✅; nuevos tests
 
 **Cómo probar con DBeaver**: `go run ./cmd/focusd -addr :4444 -gui :9011 -data ./data`; conectar a
 localhost:4444, base `postgres`, usuario `postgres`, password `4444`.
+
+### Session: December 28, 2026 - Expresiones escalares en la lista del SELECT
+
+- Fix: `SELECT 1 AS uno`, `SELECT 'hola' AS x`, `SELECT 1 + 1 AS s` y `SELECT precio * 2 AS d` devolvían NULL.
+- `ast.Identifier.Expr` (`*ScalarExpr`), `parser/scalar.go` (modo aritmético del lexer con vuelta atrás;
+  lo no soportado sigue la ruta tolerante anterior), `executor/scalar_expr.go` (evaluación y columnas
+  calculadas sobre copias de las filas). El wire escribe los float sin exponente.
+- Pendiente: una expresión no soportada con `+ / %` sigue truncando el `SELECT` como antes.
+
+### Session: December 28, 2026 - CASE, CAST, funciones escalares, límites y `\d` de psql
+
+- `ast.ScalarExpr` cubre `CASE`, `CAST`/`::`, comparaciones y funciones; `WhereClause.Expr` admite una
+  expresión como lado izquierdo. Funciones en `executor/scalar_funcs.go`. Una función desconocida junto a
+  operadores ahora es error (salvo consultas de catálogo), en vez de truncar el `SELECT`.
+- Límites (la demo pública no tiene auth y un desbordamiento de pila mata el proceso): 200 niveles, 2000
+  nodos, 1 MiB por texto, 64 MiB por consulta, cuerpo HTTP de 8 MiB (413). El wire ya limitaba a 1 MiB.
+- `catalog/psql_describe.go`: psql lee por posición y se cae si faltan columnas; cada consulta de
+  `describe.c` se reconoce por su prefijo exacto y responde su ancho (`\d+` añade columnas).
+- Pendiente: las vistas creadas en la sesión en curso no guardan `QueryText` en el catálogo en memoria,
+  así que `\d+ vista` no muestra la definición; `ORDER BY` por expresión y agregados dentro de expresiones.
+
+### Session: December 28, 2026 - UPDATE/DELETE atómicos, signo en CHECK y límite de tiempo en expresiones
+
+- `UPDATE`/`DELETE` evalúan el `WHERE` una sola vez (`matchForWrite`) antes de triggers, cascadas o escrituras;
+  FK, `UNIQUE` y `CHECK` se validan antes de aplicar. Tras el primer cambio la sentencia ya no se cancela.
+- El texto fuente de una subcláusula se toma desde `p.prevEnd`: `cur.Pos` perdía un `-` inicial.
+- El contexto llega a la evaluación de expresiones y `LIKE` tiene un presupuesto de pasos por consulta
+  (400M, unos 2 s), que es el único límite por el protocolo wire.
+- Pendiente: `- 5` (con espacio) pierde el signo en literales; `x LIKE 'a%'` sin paréntesis en la lista del
+  `SELECT` devuelve NULL; `WHERE x LIKE ...` sobre una columna simple no está soportado.
+
+### Session: December 28, 2026 - Un presupuesto por sentencia de cliente
+
+- Todo lo anidado (triggers, procedimientos) comparte el presupuesto de la sentencia; la reevaluación bajo el
+  candado también se cobra, y si falla la fila sigue seleccionada. Tras los BEFORE, solo la sentencia superior
+  recibe una ampliación, igual a lo que costó la primera selección.
+- Nuevo tope de trabajo (20M unidades: nodos, filas, texto, sentencias anidadas y guardados anidados a disco,
+  estos multiplicados por la profundidad), vigente aunque ya no haya cancelación.
+- El cobro por guardar en disco solo se aplica a triggers encadenados (anidamiento >= 2): cobrar el primer nivel
+  hacía fallar una auditoría `FOR EACH ROW` hacia las 2500 filas y, al no haber transacciones, la dejaba a medias.

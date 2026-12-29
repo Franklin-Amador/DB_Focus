@@ -16,6 +16,13 @@ type Parser struct {
 	// default). HAVING leaves may reference aggregate expressions; QUALIFY
 	// leaves may additionally reference window-function calls.
 	predClause string
+	// prevEnd is the source offset where the previously consumed token ends.
+	prevEnd int
+	// depth and nodes bound recursion and expression size; exprErr records a
+	// limit that must fail the parse instead of backtracking.
+	depth   int
+	nodes   int
+	exprErr error
 }
 
 func NewParser(input string) *Parser {
@@ -27,6 +34,7 @@ func NewParser(input string) *Parser {
 }
 
 func (p *Parser) next() {
+	p.prevEnd = p.cur.End
 	p.cur = p.peek
 	p.peek = p.l.NextToken()
 }
@@ -114,7 +122,8 @@ func (p *Parser) parseSelect() (ast.Statement, error) {
 	// Zero-argument scalar function call like SELECT version(). Aggregate calls
 	// (SUM(col), etc.) are excluded so they fall through to normal column
 	// parsing, which handles their arguments.
-	if p.cur.Type == TokenIdent && p.peek.Type == TokenLParen && !p.isFunctionCallStart() {
+	if p.cur.Type == TokenIdent && p.peek.Type == TokenLParen && !p.isFunctionCallStart() &&
+		!isScalarSyntax(p.cur.Literal) {
 		name := p.cur.Literal
 		p.next()
 		if !p.expect(TokenLParen) {
@@ -188,6 +197,11 @@ func (p *Parser) parseSelect() (ast.Statement, error) {
 // which belong to the enclosing query. ctes are attached to the returned Select.
 func (p *Parser) parseSelectCore(ctes []ast.CTE) (*ast.Select, error) {
 	stmt := &ast.Select{With: ctes}
+	// Subqueries and derived tables recurse through here.
+	if !p.enter() {
+		return nil, p.exprErr
+	}
+	defer p.leave()
 
 	if p.cur.Type == TokenDistinct {
 		stmt.Distinct = true
@@ -424,7 +438,7 @@ func (p *Parser) parseCreateProcedure() (ast.Statement, error) {
 		if !inner.expect(TokenBegin) {
 			return nil, p.errorf("expected BEGIN inside dollar-quoted procedure body")
 		}
-		bodyStart := inner.cur.Pos
+		bodyStart := inner.prevEnd
 		body, err := inner.parseStatementsBlock()
 		if err != nil {
 			return nil, err
@@ -609,7 +623,7 @@ func parseFunctionStatementBody(content string) ([]ast.Statement, string, error)
 	if inner.cur.Type == TokenBegin {
 		inner.next()
 	}
-	start := inner.cur.Pos
+	start := inner.prevEnd
 	var stmts []ast.Statement
 	for inner.cur.Type != TokenEnd && inner.cur.Type != TokenEOF {
 		s, err := inner.ParseStatement()
@@ -628,7 +642,7 @@ func parseFunctionStatementBody(content string) ([]ast.Statement, string, error)
 // The expression text is captured but not evaluated (see ast.Return).
 func (p *Parser) parseReturn() (ast.Statement, error) {
 	p.next() // consume RETURN
-	start := p.cur.Pos
+	start := p.prevEnd
 	for p.cur.Type != TokenSemicolon && p.cur.Type != TokenEnd && p.cur.Type != TokenEOF {
 		p.next()
 	}
@@ -645,7 +659,7 @@ func parseFunctionBody(content string) (*ast.Select, string, error) {
 	if inner.cur.Type == TokenEOF {
 		return nil, "", fmt.Errorf("function body must contain a SELECT (use RETURN QUERY <select>)")
 	}
-	start := inner.cur.Pos
+	start := inner.prevEnd
 	node, err := inner.parseSelect()
 	if err != nil {
 		return nil, "", err
@@ -1072,7 +1086,7 @@ func (p *Parser) parseCreateView(replace bool) (ast.Statement, error) {
 
 	// Capture the original SELECT source text so the view can be persisted as
 	// stable SQL (re-parsed on load) rather than a serialized AST.
-	queryStart := p.cur.Pos
+	queryStart := p.prevEnd
 	stmt, err := p.parseSelect()
 	if err != nil {
 		return nil, err

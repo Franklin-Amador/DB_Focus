@@ -30,6 +30,20 @@ type rowset struct {
 	cols      []joinColumn
 	rows      [][]interface{}
 	qualified bool // SELECT * emits "ref.name" (joins) instead of "name"
+	// exprRefs maps the columns used by scalar expressions to their index in
+	// a grouped rowset; nil when the rowset is not grouped.
+	exprRefs map[string]int
+}
+
+// scalarColumn returns the index of the computed scalar column whose alias is
+// ref, or -1.
+func (rs *rowset) scalarColumn(ref string) int {
+	for i, c := range rs.cols {
+		if c.scalarAlias != "" && strings.EqualFold(c.scalarAlias, ref) {
+			return i
+		}
+	}
+	return -1
 }
 
 // normExpr canonicalizes an expression text for matching (upper-case, no
@@ -71,6 +85,9 @@ func (rs *rowset) resolveWithAliases(stmt *ast.Select, ref string) (int, error) 
 	if err == nil {
 		return idx, nil
 	}
+	if i := rs.scalarColumn(ref); i >= 0 {
+		return i, nil
+	}
 	for _, id := range stmt.Columns {
 		if id.Alias == "" || !strings.EqualFold(id.Alias, ref) {
 			continue
@@ -92,7 +109,7 @@ func (rs *rowset) resolveWithAliases(stmt *ast.Select, ref string) (int, error) 
 // could not reduce to a column or function (it projects as NULL).
 func isPlaceholderAlias(stmt *ast.Select, ref string) bool {
 	for _, id := range stmt.Columns {
-		if id.Window == nil && id.Name == "" && id.Alias != "" && strings.EqualFold(id.Alias, ref) {
+		if id.Window == nil && id.Expr == nil && id.Name == "" && id.Alias != "" && strings.EqualFold(id.Alias, ref) {
 			return true
 		}
 	}
@@ -123,7 +140,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 
 	// HAVING: filter the grouped rows (aggregates, GROUP BY keys, aliases).
 	if stmt.Having != nil {
-		rows, err := filterRows(rs, stmt, stmt.Having, "HAVING")
+		rows, err := filterRows(ctx, rs, stmt, stmt.Having, "HAVING")
 		if err != nil {
 			return nil, err
 		}
@@ -137,6 +154,11 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 		return nil, err
 	}
 
+	// Scalar expressions (precio * 2 AS d), appended as extra columns.
+	if err := computeScalars(ctx, stmt, rs, itemIdx); err != nil {
+		return nil, err
+	}
+
 	// Window functions (select list + QUALIFY), appended as extra columns.
 	qualify, hidden, err := computeWindows(stmt, rs, itemIdx)
 	if err != nil {
@@ -145,7 +167,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 
 	// QUALIFY.
 	if qualify != nil {
-		rows, err := filterRows(rs, stmt, qualify, "QUALIFY", hidden)
+		rows, err := filterRows(ctx, rs, stmt, qualify, "QUALIFY", hidden)
 		if err != nil {
 			return nil, err
 		}
@@ -179,7 +201,7 @@ func (e *Executor) finishSelect(ctx context.Context, stmt *ast.Select, rs *rowse
 // filterRows keeps the rows of rs that satisfy pred. References resolve
 // against the rowset and the select-list aliases (memoized per query);
 // extra maps names to indexes that take precedence (hidden window columns).
-func filterRows(rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause string, extra ...map[string]int) ([][]interface{}, error) {
+func filterRows(ctx context.Context, rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause string, extra ...map[string]int) ([][]interface{}, error) {
 	cache := map[string]int{}
 	resolve := func(name string) (int, bool) {
 		for _, m := range extra {
@@ -199,7 +221,7 @@ func filterRows(rs *rowset, stmt *ast.Select, pred *ast.WhereClause, clause stri
 	}
 	filtered := make([][]interface{}, 0, len(rs.rows))
 	for _, row := range rs.rows {
-		ok, err := evalWhere(pred, row, resolve)
+		ok, err := evalWhere(ctx, pred, row, resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", clause, err)
 		}
@@ -220,6 +242,14 @@ func selectItemIndexes(stmt *ast.Select, rs *rowset, grouped bool) ([]int, error
 	for i, id := range stmt.Columns {
 		idxs[i] = -1
 		if id.Window != nil {
+			continue
+		}
+		if id.Expr != nil {
+			// Bound by computeScalars; it still takes its positional slot
+			// in a grouped rowset.
+			if grouped {
+				next++
+			}
 			continue
 		}
 		if grouped {
@@ -260,7 +290,11 @@ func outputName(id ast.Identifier) string {
 func orderKeys(stmt *ast.Select, rs *rowset) ([]queryutil.OrderKey, error) {
 	keys := make([]queryutil.OrderKey, 0, len(stmt.OrderBy))
 	for _, ob := range stmt.OrderBy {
-		idx, err := rs.resolveWithAliases(stmt, ob.Column.Name)
+		// A computed alias wins over a source column of the same name.
+		idx, err := rs.scalarColumn(ob.Column.Name), error(nil)
+		if idx < 0 {
+			idx, err = rs.resolveWithAliases(stmt, ob.Column.Name)
+		}
 		if err != nil {
 			if isPlaceholderAlias(stmt, ob.Column.Name) {
 				continue
@@ -464,6 +498,12 @@ func groupRows(stmt *ast.Select, rs *rowset) (*rowset, error) {
 			if id.Window != nil || isAggregateExpr(id.Name) {
 				continue
 			}
+			if id.Expr != nil {
+				if len(id.Expr.ColumnRefs()) > 0 {
+					return nil, fmt.Errorf("GROUP BY ALL: expression %s over columns is not supported, use an explicit GROUP BY", id.Alias)
+				}
+				continue // constants do not split groups
+			}
 			idx, err := rs.resolveWithAliases(stmt, id.Name)
 			if err != nil {
 				return nil, fmt.Errorf("GROUP BY ALL: %w", err)
@@ -548,7 +588,11 @@ func groupRows(stmt *ast.Select, rs *rowset) (*rowset, error) {
 		if id.Window != nil {
 			continue
 		}
-		if err := add(outputName(id), id.Name, false); err != nil {
+		name := outputName(id)
+		if id.Expr != nil {
+			name = "" // positional placeholder, not resolvable by name
+		}
+		if err := add(name, id.Name, false); err != nil {
 			return nil, err
 		}
 	}
@@ -565,6 +609,21 @@ func groupRows(stmt *ast.Select, rs *rowset) (*rowset, error) {
 		}
 		if err := add(ref, ref, true); err != nil {
 			return nil, err
+		}
+	}
+
+	// (c) Source values for columns used inside scalar expressions. Like a
+	// bare non-aggregate column they take the first value of the group; they
+	// stay anonymous so nothing else resolves against them.
+	exprRefs := map[string]int{}
+	for _, id := range stmt.Columns {
+		for _, ref := range id.Expr.ColumnRefs() {
+			idx, err := rs.resolve(ref)
+			if err != nil {
+				return nil, err
+			}
+			exprRefs[ref] = len(cols)
+			cols = append(cols, groupCol{hidden: true, srcIdx: idx, srcIdx2: -1})
 		}
 	}
 
@@ -606,7 +665,7 @@ func groupRows(stmt *ast.Select, rs *rowset) (*rowset, error) {
 	for i, c := range cols {
 		outCols[i] = joinColumn{name: c.name, expr: c.expr, typ: "TEXT", hidden: c.hidden}
 	}
-	return &rowset{cols: outCols, rows: outRows}, nil
+	return &rowset{cols: outCols, rows: outRows, exprRefs: exprRefs}, nil
 }
 
 // isAlias reports whether ref names a select-list alias.

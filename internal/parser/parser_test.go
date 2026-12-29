@@ -1317,3 +1317,48 @@ func TestParseReturnStatement(t *testing.T) {
 		t.Fatalf("expected RETURN NEW, got %q", ret.Value)
 	}
 }
+
+func TestParseScalarSelectItems(t *testing.T) {
+	sel := parseSelectT(t, "SELECT 1 + 2 * 3 AS s, 'x' k, precio * 2, -5, nombre, (precio), t.precio AS p FROM t")
+	if len(sel.Columns) != 7 {
+		t.Fatalf("expected 7 columns, got %+v", sel.Columns)
+	}
+	s := sel.Columns[0]
+	if s.Alias != "s" || s.Name != "" || s.Expr == nil || s.Expr.Op != "+" || s.Expr.Right.Op != "*" {
+		t.Fatalf("unexpected first item %+v", s)
+	}
+	if k := sel.Columns[1]; k.Alias != "k" || k.Expr == nil || k.Expr.Literal.Kind != "string" {
+		t.Fatalf("unexpected second item %+v", k)
+	}
+	if c := sel.Columns[2]; c.Alias != "expr3" || c.Expr == nil || c.Expr.Left.Column != "precio" {
+		t.Fatalf("unexpected third item %+v", c)
+	}
+	if c := sel.Columns[3]; c.Expr == nil || c.Expr.Op != "-" || c.Expr.Kind != "unary" {
+		t.Fatalf("unexpected fourth item %+v", c)
+	}
+	for _, c := range sel.Columns[4:] {
+		if c.Expr != nil {
+			t.Fatalf("bare column must not carry an expression: %+v", c)
+		}
+	}
+	if sel.Table.Name != "t" {
+		t.Fatalf("unexpected select %+v", sel)
+	}
+}
+
+func TestParseScalarBacktracks(t *testing.T) {
+	for _, q := range []string{
+		"SELECT id, CAST(a AS date) AS x FROM t",
+		"SELECT a::regclass AS x FROM t",
+		"SELECT id, unknown(a) AS x FROM t",
+		"SELECT a::pg_catalog.text AS x FROM t",
+		"SELECT COUNT(*) FROM t",
+		"SELECT t.* FROM t",
+	} {
+		for _, c := range parseSelectT(t, q).Columns {
+			if c.Expr != nil {
+				t.Errorf("%s: unexpected expression %+v", q, c.Expr)
+			}
+		}
+	}
+}

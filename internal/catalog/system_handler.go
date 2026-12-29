@@ -144,6 +144,9 @@ func (c *Catalog) HandleSystemQueryForDatabase(query string, currentDatabase str
 	if currentDatabase == "" {
 		currentDatabase = "public"
 	}
+	if result, ok := c.handlePsqlQuery(query, currentDatabase); ok {
+		return result, true
+	}
 	upper := strings.ToUpper(strings.TrimSpace(query))
 	for _, route := range systemRoutes {
 		if route.match(upper) {
